@@ -1,0 +1,240 @@
+{
+  "schema": "stillstage-rig/v1",
+  "character_id": "shape",
+  "status": "ORIGINAL_NEUTRAL_EXAMPLE",
+  "source_canvas": [
+    512,
+    512
+  ],
+  "orientation": "front",
+  "existing_pixel_likeness_only": false,
+  "assets": [
+    {
+      "id": "body",
+      "path": "body.png",
+      "sha256": "062d569ecaf517aef01c1b66d800ba944acf9c4589f540c531c02c4f2767c039",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "head",
+      "path": "head.png",
+      "sha256": "6a90a882f2d126c8997bed86ecba3c3c87edee35e7ced8aeca657f1246541422",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "mouth_rest",
+      "path": "mouth_rest.png",
+      "sha256": "8a6f458d7812aa020055ae346346a4a5f2748daa1300c7b58e57e2814762a04d",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "mouth_mbp",
+      "path": "mouth_mbp.png",
+      "sha256": "215444df08681f49073e7a73832277afc8f16f3d331dd7032c0ec0c044f15213",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "mouth_e",
+      "path": "mouth_e.png",
+      "sha256": "c78c2b22b2429d9070b684802349656330bd756ed0570cf0949d945a72c7fac2",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "mouth_ai",
+      "path": "mouth_ai.png",
+      "sha256": "72eabbf0d51b2cb8dab6c08a3247d12038e664e8c8bb2d88df8615b883a6bdec",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "mouth_o",
+      "path": "mouth_o.png",
+      "sha256": "65808418cefcb8f0f2e9a636d8682cc0e494a2889fdb082d6dec007bb7c1b623",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "blink",
+      "path": "blink.png",
+      "sha256": "dfa5c76d1fca02b51ed52d4b037cdc4e1a6c63f788d1522f32fa981807e0ddc8",
+      "image_size": [
+        512,
+        512
+      ],
+      "provenance": "Original procedural geometric example",
+      "license": "CC0-1.0"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "body",
+      "pivot": [
+        256,
+        450
+      ]
+    },
+    {
+      "id": "head",
+      "pivot": [
+        256,
+        264
+      ],
+      "parent": "body"
+    }
+  ],
+  "parts": [
+    {
+      "id": "body",
+      "asset": "body",
+      "node": "body",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.01
+    },
+    {
+      "id": "head",
+      "asset": "head",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.02
+    },
+    {
+      "id": "mouth_rest",
+      "asset": "mouth_rest",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.1
+    },
+    {
+      "id": "mouth_mbp",
+      "asset": "mouth_mbp",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.1
+    },
+    {
+      "id": "mouth_e",
+      "asset": "mouth_e",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.1
+    },
+    {
+      "id": "mouth_ai",
+      "asset": "mouth_ai",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.1
+    },
+    {
+      "id": "mouth_o",
+      "asset": "mouth_o",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.1
+    },
+    {
+      "id": "blink",
+      "asset": "blink",
+      "node": "head",
+      "rect": [
+        0,
+        0,
+        512,
+        512
+      ],
+      "z": 0.11
+    }
+  ],
+  "mouth_states": {
+    "REST": [
+      "mouth_rest"
+    ],
+    "MBP": [
+      "mouth_mbp"
+    ],
+    "E": [
+      "mouth_e"
+    ],
+    "AI": [
+      "mouth_ai"
+    ],
+    "O": [
+      "mouth_o"
+    ]
+  },
+  "blink": {
+    "part": "blink"
+  },
+  "limitations": [
+    "Original geometric example, not a real-person likeness",
+    "Pose track exercises states; no speech or phoneme claim"
+  ]
+}

@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stillstage-rig/v1",
+  "title": "Existing-pixel reusable character rig",
+  "type": "object",
+  "required": [
+    "schema",
+    "character_id",
+    "source_canvas",
+    "assets",
+    "nodes",
+    "parts",
+    "mouth_states",
+    "limitations"
+  ],
+  "properties": {
+    "schema": {
+      "const": "stillstage-rig/v1"
+    },
+    "character_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+    },
+    "source_canvas": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "existing_pixel_likeness_only": {
+      "type": "boolean"
+    },
+    "assets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "sha256",
+          "image_size"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "image_size": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "pivot"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "pivot": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "asset",
+          "node",
+          "rect"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "asset": {
+            "type": "string"
+          },
+          "node": {
+            "type": "string"
+          },
+          "rect": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 4,
+            "maxItems": 4
+          }
+        }
+      }
+    },
+    "mouth_states": {
+      "type": "object",
+      "required": [
+        "REST",
+        "MBP",
+        "AI",
+        "E",
+        "O"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "REST": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "MBP": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "AI": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "E": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "O": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$comment": "SPDX-License-Identifier: GPL-3.0-or-later"
+}

@@ -1,0 +1,36 @@
+{
+  "fps": 24,
+  "expected_frames": 72,
+  "shots": [
+    {
+      "name": "shape_pose_demo",
+      "kind": "rig",
+      "manifest": "assets/shape/rig.json",
+      "poses": "assets/shape/poses.json",
+      "poses_offset": 0,
+      "frames": 72,
+      "samples": 16,
+      "placement": {
+        "plate": "assets/shape/plate.png",
+        "origin": [
+          560,
+          50
+        ],
+        "scale": 1.5,
+        "seconds": 3,
+        "canvas": [
+          1920,
+          1080
+        ],
+        "plate_fit": "contain",
+        "idle": {
+          "head_degrees": 1,
+          "tail_degrees": 0,
+          "period_s": 3
+        }
+      }
+    }
+  ],
+  "captions": [],
+  "audio": null
+}
