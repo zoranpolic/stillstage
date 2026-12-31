@@ -15,6 +15,7 @@ def main(argv=None):
 
     p = sub.add_parser('prep', help='still -> actor layers + clean plate')
     p.add_argument('image'); p.add_argument('out'); p.add_argument('--model', default='u2net')
+    p.add_argument('--overwrite', action='store_true', help='replace the contents of a non-empty output folder')
 
     m = sub.add_parser('motion', help='prepared layers -> one moving shot')
     m.add_argument('layers'); m.add_argument('out'); m.add_argument('--seconds', type=float, default=5)
@@ -36,7 +37,7 @@ def main(argv=None):
         return 0 if rep['clock_ok'] and not rep['dark_top_frames'] and not rep['dark_bottom_frames'] else 1
     if a.cmd == 'prep':
         from . import prep
-        sc = prep.prepare(a.image, a.out, prep._session(a.model))
+        sc = prep.prepare(a.image, a.out, prep._session(a.model), overwrite=a.overwrite)
         print(len(sc['actors']), 'actors')
     elif a.cmd == 'motion':
         from .motion import render_shot

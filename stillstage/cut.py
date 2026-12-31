@@ -14,8 +14,12 @@ def load_spec(path):
         for k in ('src', 'after_still', 'poses', 'manifest'):
             if k in s:
                 s[k] = fix(s[k])
-        if 'placement' in s and 'plate' in s['placement']:
+        if isinstance(s.get('placement'), str):
+            s['placement'] = fix(s['placement'])          # a placement JSON file, relative to the shot list
+        elif isinstance(s.get('placement'), dict) and 'plate' in s['placement']:
             s['placement']['plate'] = fix(s['placement']['plate'])
+        elif 'placement' in s:
+            raise ValueError(f'shot {s.get("name")}: placement must be an object or a path to a JSON file')
     if spec.get('audio'):
         spec['audio'] = fix(spec['audio'])
     return spec
@@ -46,7 +50,6 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
 
     be = backends.load(backend, workers=workers)
     paths = be.render_stills(shots, out, fps, res)
-    t_render = time.time() - t0
     for i, s in enumerate(shots):
         if paths[i]:
             continue
@@ -62,6 +65,7 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
         else:
             raise RuntimeError(f'backend returned no clip for still shot {s["name"]}')
 
+    t_render = time.time() - t0
     parts = []
     tf = spec['title']['frames'] if spec.get('title') else 0
     if tf:

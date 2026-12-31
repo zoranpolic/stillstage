@@ -19,22 +19,28 @@ def _session(model='u2net'):
     return new_session(model)
 
 
-def prepare(path, out, session=None, overrides=None, min_area=0.004):
+def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=False):
     import cv2
     from PIL import Image
     from rembg import remove
     overrides = overrides or {}
+    if os.path.isdir(out) and os.listdir(out) and not overwrite:
+        raise FileExistsError(f'{out} is not empty; pass overwrite=True (or --overwrite) to replace its contents')
     os.makedirs(out, exist_ok=True)
     src = Image.open(path).convert('RGB')
     W, H = src.size
     a = np.array(remove(src, session=session or _session()))[:, :, 3]
-    m = (a > 8).astype(np.uint8)
-    for x, y, w, h in overrides.get('exclude_boxes', []):
-        m[y:y + h, x:x + w] = 0
+    boxes = overrides.get('exclude_boxes', [])
+    excl = np.zeros((H, W), bool)
+    for x, y, w, h in boxes:
+        excl[max(0, y):y + h, max(0, x):x + w] = True
+    m = ((a > 8) & ~excl).astype(np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     m = np.zeros_like(m)
     cv2.drawContours(m, cs, -1, 1, -1)
+    m[excl] = 0                     # exclusions win over closing and outline filling
+    a = np.where(excl, 0, a)
     n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
     rgb = np.array(src)
     actors, keep = [], np.zeros_like(m)
@@ -57,7 +63,10 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004):
         if 0 <= k < len(actors):
             actors[k]['prop'] = False
     mask = cv2.dilate(keep * 255, np.ones((21, 21), np.uint8))
-    plate = cv2.inpaint(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), mask, 15, cv2.INPAINT_TELEA)
+    mask[excl] = 0
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    plate = cv2.inpaint(bgr, mask, 15, cv2.INPAINT_TELEA)
+    plate[excl] = bgr[excl]         # excluded areas keep their original pixels exactly
     cv2.imwrite(os.path.join(out, 'plate.png'), plate)
     scene = {'W': W, 'H': H, 'source': os.path.abspath(path), 'actors': actors}
     with open(os.path.join(out, 'scene.json'), 'w') as f:

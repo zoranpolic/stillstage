@@ -34,7 +34,7 @@ Homepage = "https://github.com/zoranpolic/stillstage"
 include = ["stillstage*"]
 
 [tool.setuptools.package-data]
-stillstage = ["blender/*.py"]
+stillstage = ["blender/*.py", "rig/*.json"]
 
 [tool.pytest.ini_options]
 markers = ["blender: needs Blender, ffmpeg and the cutout model (slow)"]

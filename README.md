@@ -9,7 +9,7 @@ and want to see the film *move* before spending days or credits on full animatio
 
 1. **cuts out the figures** in each still and fills the background behind them (rembg + OpenCV);
 2. **stages each still in Blender**: figures sway and breathe, nearer figures get depth parallax, and the camera
-   pushes, pulls or pans, while framing rules keep heads in frame and never show past the picture's edge;
+   pushes, pulls or pans. Framing rules keep the camera inside the picture and lift it to keep the tops of detected figures in frame (as far as the cutout found them);
 3. **plays video clips** for an exact number of frames, optionally ending on a held still;
 4. **lip-syncs character rigs to a vocal track** (mouth poses and blinks from a separated vocal stem);
 5. **adds a title card and captions** and joins everything **frame-exact**, so captions never drift;
@@ -22,7 +22,7 @@ camera work, not character animation.
 
 ## Install
 
-Requirements: Python 3.9+, [Blender](https://www.blender.org/download/) 4.2+ and `ffmpeg` on your PATH.
+Requirements: Python 3.9+, [Blender](https://www.blender.org/download/) and `ffmpeg` on your PATH. Tested with Blender 5.2.3 on macOS; other recent versions should work but are untested.
 
 ```bash
 pip install "stillstage[all] @ git+https://github.com/zoranpolic/stillstage"
@@ -83,12 +83,12 @@ Paths are relative to the shot-list file. Caption `start`/`end` are frames on th
 
 | key | meaning |
 |---|---|
-| `exclude_boxes` | `[[x, y, w, h], ...]`: pixels here are never a figure (they stay in the background) |
-| `props` | actor indexes that should not move |
+| `exclude_boxes` | `[[x, y, w, h], ...]`: pixels here are never part of a figure and keep their original pixels in the background |
+| `props` | actor indexes that stay fixed to the background (only the camera moves them) |
 | `move` | actor indexes that should move even though they are wider than tall (pets, people lying down) |
 
 Actor indexes are listed in `out/layers/<hash>/scene.json`. Run `stillstage prep image.png layers/` to inspect a
-single still.
+single still (it refuses a non-empty folder unless you pass `--overwrite`).
 
 ## Lip-sync
 
@@ -98,13 +98,12 @@ stillstage visemes separated/htdemucs/song/vocals.wav poses.json --fps 24
 ```
 
 `poses.json` holds one rig pose per frame (`REST`, `MBP`, `E`, `AI`, `O`) plus blinks. Poses come from loudness
-and the low-band energy share, not phoneme recognition. That is good enough for singing and broad dialogue in
-a first cut. A one- or two-frame silence between voiced frames becomes `MBP`, so the lips close between syllables.
+and the low-band energy share, not phoneme recognition. It is meant for rough timing in a first cut, not accurate speech. A one- or two-frame silence between voiced frames becomes `MBP`, so the lips close between syllables.
 
 ## Rigs
 
 A rig is a JSON manifest of layered PNG parts with pivots and mouth and blink states. See
-[`stillstage/rig/schema.json`](stillstage/rig/schema.json) and the procedural sample rig in `examples/`.
+[`stillstage/rig/schema.json`](stillstage/rig/schema.json) and the procedural sample rig in `examples/` (`stillstage cut examples/rig_shots.json out-rig/`; see `examples/README-rig.md`).
 
 ## Checks
 

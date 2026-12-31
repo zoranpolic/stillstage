@@ -61,7 +61,7 @@ def actor_motion(actor, W, H, frames, fps, preset, seed_phase):
     breath = 0 if prop else (0.004 if big else 0.012)
     _, _, x0, x1 = PRESETS[preset]
     depth = actor['base'][1] / H
-    k = 0.15 if big else 0.6
+    k = 0 if prop else (0.15 if big else 0.6)   # props stay fixed to the background; only the camera moves
     out = []
     for f in range(frames):
         t = f / fps

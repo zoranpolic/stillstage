@@ -28,7 +28,7 @@ class LocalBackend:
             if not os.path.exists(os.path.join(d, 'scene.json')):
                 if session is None:
                     session = prep._session(self.model)
-                prep.prepare(s['src'], d, session, s.get('overrides'))
+                prep.prepare(s['src'], d, session, s.get('overrides'), overwrite=True)
             dirs.append(d)
         return dirs
 
