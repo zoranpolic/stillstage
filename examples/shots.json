@@ -1,0 +1,58 @@
+{
+ "fps": 24,
+ "title": {
+  "text": "A Day at the Fair\nA stillstage example",
+  "frames": 48
+ },
+ "shots": [
+  {
+   "name": "S01-ARRIVE",
+   "kind": "still",
+   "src": "art/scene1.png",
+   "frames": 96,
+   "preset": "push"
+  },
+  {
+   "name": "S02-THE-DOG",
+   "kind": "still",
+   "src": "art/scene2.png",
+   "frames": 72,
+   "preset": "panR",
+   "overrides": {
+    "move": [
+     1
+    ]
+   }
+  },
+  {
+   "name": "S03-WAVE",
+   "kind": "still",
+   "src": "art/scene3.png",
+   "frames": 96,
+   "preset": "pull",
+   "overrides": {
+    "move": [
+     1
+    ]
+   }
+  }
+ ],
+ "captions": [
+  {
+   "text": "Two friends arrive at the fair.",
+   "start": 48,
+   "end": 144
+  },
+  {
+   "text": "Someone else is already waiting.",
+   "start": 150,
+   "end": 216
+  },
+  {
+   "text": "Hello again!",
+   "start": 224,
+   "end": 312
+  }
+ ],
+ "audio": null
+}

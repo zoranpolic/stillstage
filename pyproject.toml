@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stillstage"
+version = "0.1.0"
+description = "Turn still pictures and a shot list into a moving, captioned first cut: cutout motion, camera moves, lip-sync to vocals, frame-exact assembly and automatic checks."
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.9"
+authors = [{ name = "Zoran Polic" }]
+keywords = ["animation", "animatic", "blender", "video", "storyboard", "lip-sync", "parallax"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Video",
+  "Topic :: Multimedia :: Graphics :: 3D Rendering",
+]
+dependencies = ["numpy>=1.23", "pillow>=10.1", "opencv-python-headless>=4.8"]
+
+[project.optional-dependencies]
+cutout = ["rembg>=2.0.50", "onnxruntime>=1.16"]
+lipsync = ["soundfile>=0.12"]
+all = ["rembg>=2.0.50", "onnxruntime>=1.16", "soundfile>=0.12"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+stillstage = "stillstage.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/zoranpolic/stillstage"
+
+[tool.setuptools.packages.find]
+include = ["stillstage*"]
+
+[tool.setuptools.package-data]
+stillstage = ["blender/*.py"]
+
+[tool.pytest.ini_options]
+markers = ["blender: needs Blender, ffmpeg and the cutout model (slow)"]
