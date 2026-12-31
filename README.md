@@ -22,7 +22,7 @@ camera work, not character animation.
 
 ## Install
 
-Requirements: Python 3.9+, [Blender](https://www.blender.org/download/) and `ffmpeg` on your PATH. Tested with Blender 5.2.3 on macOS; other recent versions should work but are untested.
+Requirements: Python 3.10+, [Blender](https://www.blender.org/download/) and `ffmpeg` on your PATH. Tested with Blender 5.2.3 on macOS; other recent versions should work but are untested.
 
 ```bash
 pip install "stillstage[all] @ git+https://github.com/zoranpolic/stillstage"
