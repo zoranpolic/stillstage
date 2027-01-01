@@ -131,7 +131,9 @@ are optional; the default backend is local. Builds run serially. Each build re-c
 directory (`work/` inside the preview output) with the changed-shots path, so after the first build only
 the shots you changed are rendered again; at 540p on the local backend it uses the draft profile. The movie,
 report and review images are then copied into a fresh, uniquely named revision directory (no previous
-preview is overwritten). Spec, referenced source,
+preview is overwritten). Where the filesystem supports it (APFS, btrfs, XFS) the copies are copy-on-write
+clones that initially share blocks with the work file; each rebuild writes new blocks, so a long revision
+history still uses disk. Elsewhere each revision is a full copy. Spec, referenced source,
 mask and JSON dependency content changes trigger builds, including same-size edits.
 Inputs must be outside the preview output directory. Output files are not watched.
 

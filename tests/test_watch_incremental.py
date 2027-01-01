@@ -59,3 +59,25 @@ def test_watch_defaults_to_the_incremental_builder(tmp_path, monkeypatch):
     spec.write_text(json.dumps({'fps': 24, 'shots': []}))
     watch_mod.watch(spec, tmp_path/'out', sleep=lambda n: None, report=lambda m: None, max_polls=1)
     assert made == [(tmp_path/'out').resolve()/'work']
+
+
+def test_published_revision_survives_in_place_rewrite_of_the_work_file(tmp_path):
+    work = tmp_path/'work.mp4'; work.write_bytes(b'first build' * 1000)
+    target = tmp_path/'rev.mp4'
+    watch_mod._publish_copy(work, target)
+    with open(work, 'r+b') as fh:      # ffmpeg -y rewrites its output in place
+        fh.truncate(0); fh.write(b'second build')
+    assert target.read_bytes() == b'first build' * 1000
+
+
+def test_failed_clone_falls_back_to_a_plain_copy(tmp_path, monkeypatch):
+    import subprocess
+    work = tmp_path/'work.mp4'; work.write_bytes(b'movie')
+    target = tmp_path/'rev.mp4'
+    def failing(cmd, **kw):
+        target.write_bytes(b'partial')
+        return subprocess.CompletedProcess(cmd, 1)
+    monkeypatch.setattr(subprocess, 'run', failing)
+    monkeypatch.setattr('platform.system', lambda: 'Darwin')
+    assert watch_mod._publish_copy(work, target) == 'copy'
+    assert target.read_bytes() == b'movie'

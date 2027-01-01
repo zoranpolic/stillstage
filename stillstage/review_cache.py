@@ -4,7 +4,7 @@ import json
 import os
 import platform
 import sys
-from types import FunctionType, BuiltinFunctionType
+from types import FunctionType, BuiltinFunctionType, MethodDescriptorType
 from pathlib import Path
 import shutil
 import tempfile
@@ -36,8 +36,8 @@ def _callable_identity(function):
         if body is None:
             raise ValueError('unknown loaded Python reader')
         return {'body': body, 'defaults': values(function.__defaults__), 'kwdefaults': values(function.__kwdefaults__)}
-    if isinstance(function, BuiltinFunctionType):
-        return {'native_callable': [function.__module__, function.__qualname__]}
+    if isinstance(function, (BuiltinFunctionType, MethodDescriptorType)):
+        return {'native_callable': [getattr(function, '__module__', 'numpy'), function.__qualname__]}
     raise ValueError('unknown loaded pixel reader')
 
 
@@ -48,6 +48,16 @@ def _qualified_reader(function, module):
             or Path(function.__code__.co_filename).resolve() != Path(module.__file__).resolve()):
         raise ValueError('unknown or external pixel reader ownership/source')
     return _callable_identity(function)
+
+
+def _tile_readers():
+    import numpy as np
+    values = (np.frombuffer, np.ndarray.reshape, np.ndarray.tobytes)
+    if not isinstance(values[0], BuiltinFunctionType) or values[0].__module__ != 'numpy':
+        raise ValueError('unknown raw tile reader')
+    if any(not isinstance(v, MethodDescriptorType) or v.__objclass__ is not np.ndarray for v in values[1:]):
+        raise ValueError('unknown raw tile methods')
+    return [_callable_identity(v) for v in values]
 
 
 def _implementation():
@@ -68,7 +78,7 @@ def _implementation():
                if isinstance(value, FunctionType) and value.__module__ == module.__name__}
     # These dispatch points are mandatory even when replaced by an imported function
     # or callable object. Filtering module-owned functions alone silently omitted them.
-    mandatory = {'review': (review, ('_selection', '_label', '_build_review_sheet')),
+    mandatory = {'review': (review, ('_selection', '_label', '_build_review_sheet', '_build_tile', '_assemble_tiles')),
                  'qa': (qa, ('_frames', '_frame', '_blocks', 'show_through')),
                  'fast2d': (fast2d, ('frames', 'coverage', '_load', '_actor_matrix', '_camera_matrix', '_compose', '_premultiply', '_over'))}
     for prefix, (module, names) in mandatory.items():
@@ -80,8 +90,12 @@ def _implementation():
         ('PngImageFile.load_read', PngImagePlugin.PngImageFile.load_read, PngImagePlugin))})
     readers.update({name: _callable_identity(value) for name, value in (
         ('cv2.resize', cv2.resize), ('cv2.imwrite', cv2.imwrite), ('cv2.warpAffine', cv2.warpAffine),
-        ('cv2.putText', cv2.putText), ('numpy.asarray', numpy.asarray))})
-    return {'code': {p.name: _sha(p) for p in sorted(package.glob('*.py'))},
+        ('cv2.putText', cv2.putText), ('numpy.asarray', numpy.asarray), ('numpy.frombuffer', numpy.frombuffer),
+        ('numpy.ndarray.tobytes', numpy.ndarray.tobytes), ('numpy.ndarray.reshape', numpy.ndarray.reshape))})
+    for name in ('__call__', 'key', 'promote'):
+        readers['tile_cache.' + name] = _qualified_reader(getattr(_TileCache, name), sys.modules[__name__])
+    tile_readers = _tile_readers()
+    return {'tile_readers': tile_readers, 'code': {p.name: _sha(p) for p in sorted(package.glob('*.py'))},
             'loaded_readers': readers,
             'review_style': {'tile_w': review.TILE_W, 'tile_h': review.TILE_H, 'bar': review.BAR,
                              'font': cv2.FONT_HERSHEY_SIMPLEX, 'line': cv2.LINE_AA,
@@ -98,7 +112,16 @@ def _implementation():
                           'sha256': _sha(shutil.which(n) or n)} for n in ('ffmpeg', 'ffprobe')}}
 
 
-def _key(report, shots, paths, plans, cols):
+def _tile_payload(name, why, shot, clip, risk, plan):
+    row = {'name': name, 'why': why, 'frames': shot['frames'], 'risk': {k: risk.get(k) for k in ('actual_mode', 'reasons', 'show_through', 'motion_scale', 'preset_choice')},
+           'clip': _sha(clip)}
+    if why == 'review':
+        dependencies = [plan.get('source') or shot['src'], plan['plate']]
+        dependencies.extend(a['png'] for a in plan.get('actors', []))
+        row.update(plan=plan, files={str(p): _sha(p) for p in dependencies})
+    return row
+
+def _key(report, shots, paths, plans, cols, implementation=None):
     from .review import _selection
     by_name, risks, items = _selection(report, shots)
     selected, seen = [], set()
@@ -107,15 +130,9 @@ def _key(report, shots, paths, plans, cols):
             continue
         seen.add(name)
         i, shot = by_name[name]  # unknown/missing inputs cannot produce a reusable receipt
-        row = {'name': name, 'why': why, 'frames': shot['frames'], 'risk': {k: risks.get(name, {}).get(k) for k in ('actual_mode', 'reasons', 'show_through', 'motion_scale', 'preset_choice')},
-               'clip': _sha(paths[i])}
-        if why == 'review':
-            plan = plans[i]
-            dependencies = [plan.get('source') or shot['src'], plan['plate']]
-            dependencies.extend(a['png'] for a in plan.get('actors', []))
-            row.update(plan=plan, files={str(p): _sha(p) for p in dependencies})
+        row = _tile_payload(name, why, shot, paths[i], risks.get(name, {}), plans.get(i))
         selected.append(row)
-    payload = {'schema': 1, 'selected': selected, 'cols': cols, 'implementation': _implementation()}
+    payload = {'schema': 1, 'selected': selected, 'cols': cols, 'implementation': _implementation() if implementation is None else implementation}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
@@ -139,7 +156,8 @@ def cached_review_sheet(report, shots, paths, plans, out_path, cols=3):
     receipt = out_path + '.cache.json'
     key = None
     try:
-        key = _key(report, shots, paths, plans, cols)
+        implementation = _implementation()
+        key = _key(report, shots, paths, plans, cols, implementation)
         with open(receipt) as f:
             old = json.load(f)
         if _valid_receipt(old, key, out_path) and _key(report, shots, paths, plans, cols) == key:
@@ -148,16 +166,17 @@ def cached_review_sheet(report, shots, paths, plans, out_path, cols=3):
     except Exception as exc:  # advisory identity/receipt failure must not suppress a new sheet
         info['miss_reason'] = type(exc).__name__
     info['hash_s'] = time.perf_counter() - start
+    tile_cache = _TileCache(report, shots, paths, plans, out_path + '.tiles', info, implementation) if key is not None else None
     try:
         fd, temporary = tempfile.mkstemp(prefix='.review-', suffix='.jpg', dir=os.path.dirname(out_path) or '.')
         os.close(fd)
     except OSError as exc:
-        built, status = _build_review_sheet(report, shots, paths, plans, out_path, cols)
+        built, status = _build_review_sheet(report, shots, paths, plans, out_path, cols, tile_cache)
         info.update(status, cache_write_error=str(exc), total_s=time.perf_counter() - start)
         return built, info
     receipt_temp = None
     try:
-        built, status = _build_review_sheet(report, shots, paths, plans, temporary, cols)
+        built, status = _build_review_sheet(report, shots, paths, plans, temporary, cols, tile_cache)
         info.update(status)
         info['build_s'] = time.perf_counter() - start - info['hash_s']
         if built is None:
@@ -173,6 +192,8 @@ def cached_review_sheet(report, shots, paths, plans, out_path, cols=3):
                 stable = _key(report, shots, paths, plans, cols) == key
             except Exception:
                 pass
+        if tile_cache is not None and stable:
+            tile_cache.promote()
         os.replace(temporary, out_path)
         # Remove stale receipts even when a new result is partial or inputs changed mid-build.
         try:
@@ -201,3 +222,91 @@ def cached_review_sheet(report, shots, paths, plans, out_path, cols=3):
                     os.unlink(path)
                 except OSError:
                     pass
+
+
+class _TileCache:
+    """Advisory lossless labelled tiles; reachable only from changed-sheet reuse."""
+    def __init__(self, report, shots, paths, plans, directory, info, implementation):
+        self.report, self.shots, self.paths, self.plans = report, shots, paths, plans
+        self.directory, self.info = Path(directory), info
+        self.implementation, self.pending = implementation, []
+        info.update(tile_hits=0, tile_builds=0)
+
+    def key(self, name, why, i):
+        risk = {r.get('shot'): r for r in self.report.get('shot_risk', [])}.get(name, {})
+        payload = _tile_payload(name, why, self.shots[i], self.paths[i], risk, self.plans.get(i))
+        payload.update(schema=2, implementation=self.implementation)
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+    def __call__(self, name, why, i, build):
+        import numpy as np
+        from . import review
+        shape = (review.TILE_H + review.BAR, review.TILE_W, 3)
+        key = None
+        try:
+            if any(type(n) is not int or n <= 0 or n > 4096 for n in shape):
+                raise ValueError('unsupported tile dimensions')
+            key = self.key(name, why, i)
+            artifact = self.directory / (key + '.tile')
+            receipt = self.directory / (key + '.json')
+            maximum = shape[0] * shape[1] * shape[2]
+            with artifact.open('rb') as raw:
+                data = raw.read(maximum + 1)
+            if len(data) != maximum:
+                raise ValueError('invalid raw tile length')
+            if receipt.stat().st_size > 1024:
+                raise ValueError('oversized tile receipt')
+            with receipt.open('rb') as f:
+                receipt_bytes = f.read(1025)
+            if len(receipt_bytes) > 1024:
+                raise ValueError('oversized tile receipt')
+            value = json.loads(receipt_bytes)
+            if (type(value) is not dict or set(value) != {'schema', 'key', 'artifact_sha256', 'complete'}
+                    or type(value['schema']) is not int or value['schema'] != 1
+                    or value['complete'] is not True or value['key'] != key
+                    or value['artifact_sha256'] != hashlib.sha256(data).hexdigest()):
+                raise ValueError('invalid tile receipt')
+            tile = np.frombuffer(data, dtype=np.uint8).reshape(shape)
+            if type(tile) is not np.ndarray or tile.dtype != np.uint8 or tile.shape != shape:
+                raise ValueError('invalid decoded tile')
+            self.info['tile_hits'] += 1
+            return tile, {'complete': True, 'issues': []}
+        except Exception:
+            pass
+        self.info['tile_builds'] += 1
+        tile, status = build()
+        try:
+            if (key is not None and type(tile) is np.ndarray and status['complete']
+                    and tile.dtype == np.uint8 and tile.shape == shape
+                    and self.key(name, why, i) == key):
+                self.pending.append((key, tile.tobytes(order='C')))
+        except Exception as exc:
+            self.info['tile_cache_error'] = type(exc).__name__
+        return tile, status
+
+    def promote(self):
+        """Called only after the whole transaction's full post-key is unchanged."""
+        for key, data in self.pending:
+            temps = []
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                artifact = self.directory / (key + '.tile')
+                receipt = self.directory / (key + '.json')
+                fd, temporary = tempfile.mkstemp(prefix='.tile-', dir=self.directory)
+                temps.append(temporary)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(data)
+                os.replace(temporary, artifact)
+                fd, temporary = tempfile.mkstemp(prefix='.tile-', dir=self.directory)
+                temps.append(temporary)
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'schema': 1, 'key': key, 'artifact_sha256': hashlib.sha256(data).hexdigest(), 'complete': True}, f)
+                os.replace(temporary, receipt)
+            except Exception as exc:
+                self.info['tile_cache_error'] = type(exc).__name__
+            finally:
+                for temporary in temps:
+                    try:
+                        os.unlink(temporary)
+                    except OSError:
+                        pass

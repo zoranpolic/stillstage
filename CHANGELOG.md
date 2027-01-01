@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.6.1
+
+Quicker camera-move edits and lighter watch revisions.
+
+- The review sheet reuses the tiles of shots that did not change. On one Mac, changing the camera move of one shot shown on the 81-shot test film's review sheet rebuilt one tile and reused nine: the sheet took about 1.3 s instead of 7 s, and the sheet and movie were byte-identical to a full rebuild.
+- `stillstage watch` publishes each revision's movie and review images as copy-on-write clones where the filesystem supports them (APFS on macOS; btrfs or XFS on Linux), falling back to a plain copy. A clone initially shares its blocks with the work file, so a 293 MB draft revision took 0.004 s on one Mac; later builds cannot change a published revision, and a long revision history still uses disk as the work file is rewritten.
+- New guide, [Working fast](docs/fast-edits.md): drafts, watch and changed-shot re-cuts, with measured times.
+
 ## 0.6.0
 
 Faster edits. On one Mac, a warm caption-only edit of the 81-shot test film re-cuts in about 44 s at 1080p (about 72 s before these optimizations); a one-shot draft edit takes about 17 s in `stillstage watch`. Full-quality output is unchanged; drafts are smaller files.

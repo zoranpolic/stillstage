@@ -47,6 +47,7 @@ The walkthrough's five-minute estimate covers setup after dependencies are insta
 ## Documentation
 
 - [Getting started and troubleshooting](docs/getting-started.md)
+- [Working fast: drafts, watch and changed-shot re-cuts](docs/fast-edits.md)
 - [Shot lists, camera presets and cutout overrides](docs/shot-list.md)
 - [CSV planning, transitions and preserving source composition](docs/planning.md)
 - [Rigs and rough lip-sync](docs/rigs.md)

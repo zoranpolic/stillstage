@@ -1,6 +1,7 @@
 """Serial, content-based preview watcher; no daemon or publication actions."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 
@@ -62,6 +63,30 @@ def fingerprint(spec_path, output):
     return digest.hexdigest()
 
 
+def _publish_copy(source, target):
+    """Copy a built file into a revision: a copy-on-write clone where the filesystem supports it (APFS,
+    btrfs, XFS), so blocks are shared until one side changes and later rebuilds of the work file cannot change it;
+    otherwise a plain copy. Returns 'reflink' (Linux, clone guaranteed), 'clone-or-copy' (macOS cp -c, which
+    silently copies when cloning is unavailable) or 'copy'."""
+    import platform
+    import shutil
+    import subprocess
+    system = platform.system()
+    flag = {'Darwin': ['-c'], 'Linux': ['--reflink=always']}.get(system)
+    if flag:
+        try:
+            if subprocess.run(['cp', *flag, str(source), str(target)], capture_output=True, timeout=60).returncode == 0:
+                return 'reflink' if system == 'Linux' else 'clone-or-copy'
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            os.remove(target)   # a failed clone may leave a partial file
+        except OSError:
+            pass
+    shutil.copy2(source, target)
+    return 'copy'
+
+
 def incremental_builder(work):
     """Build every revision in one working output with the changed-shots path, then copy the result into the
     revision's own directory. Unchanged shots are reused, so a small edit re-cuts quickly; each revision
@@ -75,17 +100,18 @@ def incremental_builder(work):
         report = cut(spec, str(work), backend=backend, res=res, changed=local, draft=local and res == 540)
         revision = Path(revision)
         published = dict(report, work=str(work))
-        shutil.copy2(Path(work) / 'first-cut.mp4', revision / 'first-cut.mp4')
+        copies = [_publish_copy(Path(work) / 'first-cut.mp4', revision / 'first-cut.mp4')]
         published['out'] = str(revision / 'first-cut.mp4')
         for key in ('caption_sheet', 'review_sheet'):
             # Only an image this build reported is published; a stale one left in the work dir never is.
             produced = report.get(key)
             if produced and Path(produced).is_file():
                 copy = revision / Path(produced).name
-                shutil.copy2(produced, copy)
+                copies.append(_publish_copy(produced, copy))
                 published[key] = str(copy)
             else:
                 published[key] = None
+        published['revision_copies'] = copies
         (revision / 'report.json').write_text(json.dumps(published, indent=1))
         return published
     return build
