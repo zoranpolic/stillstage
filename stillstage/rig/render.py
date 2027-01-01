@@ -4,6 +4,7 @@
 import hashlib, json, math, shutil, subprocess
 from pathlib import Path
 from .loader import load_rig, pack_rig, instantiate, resolve_pose, POSES
+from .gestures import compile_gestures
 
 ROOT = Path(__file__).resolve().parent
 
@@ -113,6 +114,10 @@ def stage_job(manifest, poses, placement, jobdir, *, samples=16):
     place = validate_placement(raw, placement.parent)
     track = validate_track(json.loads(poses.read_text()), place['seconds'])
     rig = load_rig(manifest)
+    gestures = None
+    if 'gestures' in raw:
+        gestures = compile_gestures(raw['gestures'], rig.data['nodes'],
+                                    {p['node'] for p in rig.data['parts']}, track['frames'])
     for pose, blink in set(zip(track['poses'], track['blink'])):
         resolve_pose(rig, pose, blink=blink)
     from PIL import Image, ImageStat
@@ -201,6 +206,9 @@ def stage_job(manifest, poses, placement, jobdir, *, samples=16):
             'Layer motion is2D, not a new3D performance',
         ],
     }
+    if gestures is not None:
+        shutil.copy2(ROOT / 'gestures.py', inp / 'gestures.py')
+        cfg['gesture_tracks'] = {rig.character_id + '__' + node: values for node, values in gestures.items()}
     if 'camera' in place:
         cfg['camera'] = place['camera']
     (inp / 'config.json').write_text(json.dumps(cfg, indent=2) + '\n')
@@ -347,7 +355,14 @@ def render_shot(shot, out, fps=24, res=1080):
     if isinstance(place.get('plate'), str):
         place['plate'] = str((base / Path(place['plate']).expanduser()).resolve())
     validate_placement(place, base)
-    load_rig(manifest)
+    rig = load_rig(manifest)
+    if 'gestures' in shot:
+        if 'gestures' in place:
+            raise ValueError('Specify gestures in shot or placement, not both')
+        place['gestures'] = shot['gestures']
+    if 'gestures' in place:
+        compile_gestures(place['gestures'], rig.data['nodes'],
+                         {p['node'] for p in rig.data['parts']}, n)
     samples = shot.get('samples', 16)
     if type(samples) is not int or samples not in [1, 4, 8, 16, 32, 64]:
         raise ValueError('Unsupported samples')

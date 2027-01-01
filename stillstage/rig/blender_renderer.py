@@ -153,6 +153,11 @@ for sel in merged['sprite_states']:
         for v in sel['states']
     ):
         raise ValueError('Unsupported mouth selector for actor')
+gesture_tracks = {}
+if 'gesture_tracks' in cfg:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gestures import validate_compiled
+    gesture_tracks = validate_compiled(cfg['gesture_tracks'], seen, NF)
 out.mkdir(parents=True, exist_ok=True)
 start = time.monotonic()
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -400,6 +405,8 @@ for frame in range(NF):
         ):
             raise ValueError('Idle angle must be finite within15degrees')
         deg = amp * math.sin(t * math.tau / period)
+        if name in gesture_tracks and gesture_tracks[name][frame] is not None:
+            deg = gesture_tracks[name][frame]
         angles.setdefault(name, []).append(deg)
         pb.rotation_mode = 'QUATERNION'
         m = pb.bone.matrix_local.to_3x3()
@@ -541,5 +548,8 @@ r = {
         'No new art/audio/music/generation',
     ],
 }
+if 'gesture_tracks' in cfg:
+    r['gesture_tracks'] = gesture_tracks
+    r['gesture_scope'] = 'Explicit local-frame 2D inclination; windows override idle; no3D pitch or anatomy certification'
 (out / 'scene-audit.json').write_text(json.dumps(r, indent=2) + '\n')
 print('RIG_RENDER_DONE', NF)

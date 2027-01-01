@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Optional Blender integration
+
+# Explicit opt-in only; ordinary pushes and pull requests do not download Blender.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blender-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLENDER_VERSION: '5.2.3'
+      # Official blender-5.2.3.sha256, checked before extraction.
+      BLENDER_SHA256: 78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install FFmpeg and headless software graphics
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            ffmpeg xz-utils xvfb xauth libgl1 libegl1 libgl1-mesa-dri \
+            libxrender1 libxi6 libxfixes3 libxkbcommon0 libsm6
+      - name: Download and verify official Blender archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          # Blender's own download page routes Linux downloads through this mirror service.
+          base='https://mirror.blender.org/release/Blender5.2'
+          install_dir="$RUNNER_TEMP/blender"
+          mkdir -p "$install_dir"
+          cd "$install_dir"
+          curl --fail --location --retry 3 --connect-timeout 30 --max-time 120 \
+            "$base/blender-${BLENDER_VERSION}.sha256" -o official.sha256
+          # Fail if the official manifest no longer agrees with the reviewed pin.
+          printf '%s  %s\n' "$BLENDER_SHA256" "$archive" > expected.sha256
+          grep -Fx -- "$(cat expected.sha256)" official.sha256
+          curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
+            "$base/$archive" -o "$archive"
+          sha256sum --check --strict expected.sha256
+          tar -xJf "$archive"
+          printf 'STILLSTAGE_BLENDER=%s/blender-%s-linux-x64/blender\n' \
+            "$install_dir" "$BLENDER_VERSION" >> "$GITHUB_ENV"
+      - name: Install integration-test dependencies (no model weights)
+        run: python -m pip install -e '.[dev]'
+      - name: Verify tools and run neutral Blender tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$STILLSTAGE_BLENDER" --version
+          ffmpeg -version
+          ffprobe -version
+          # Xvfb and Mesa provide software graphics for Eevee without a GPU runner.
+          xvfb-run -a -s '-screen 0 1920x1080x24' \
+            python -m pytest -m blender --strict-markers -rs

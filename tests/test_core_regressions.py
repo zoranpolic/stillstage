@@ -17,7 +17,7 @@ def fake_rembg(monkeypatch):
         a = np.zeros((h, w), np.uint8)
         a[20:80, 20:80] = 255
         return Image.fromarray(np.dstack([np.array(img), a]))
-    mod = types.SimpleNamespace(remove=remove, new_session=lambda *_: None)
+    mod = types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: None)
     monkeypatch.setitem(sys.modules, 'rembg', mod)
     return mod
 
@@ -75,3 +75,55 @@ def test_placement_wrong_type_is_rejected(tmp_path):
     p.write_text(json.dumps({'shots': [{'name': 'R', 'kind': 'rig', 'frames': 1, 'placement': 3}]}))
     with pytest.raises(ValueError):
         load_spec(str(p))
+
+
+def test_cutout_score_prefers_solid_single_figure():
+    import numpy as np
+    from stillstage.prep import cutout_score
+    solid = np.zeros((200, 200), np.uint8); solid[40:160, 60:140] = 255
+    soft = solid.copy(); soft[40:160, 60:140] = 120            # same shape, model unsure everywhere
+    frag = np.zeros((200, 200), np.uint8)
+    for y in range(20, 180, 8):
+        frag[y:y + 3, 20:180:7] = 255                          # foreground shattered into specks
+    assert cutout_score(solid) < cutout_score(soft)
+    assert cutout_score(solid) < cutout_score(frag)
+    assert cutout_score(np.zeros((200, 200), np.uint8)) == 9.0          # found nothing
+    assert cutout_score(np.full((200, 200), 255, np.uint8)) == 9.0      # took the whole picture
+
+
+def test_best_alpha_keeps_lowest_score(monkeypatch):
+    import numpy as np, types, sys
+    from PIL import Image
+    from stillstage import prep
+    good = np.zeros((100, 100, 4), np.uint8); good[20:80, 30:70, 3] = 255
+    bad = np.zeros((100, 100, 4), np.uint8); bad[20:80, 30:70, 3] = 100
+    outs = {'bad': bad, 'good': good}
+    monkeypatch.setitem(sys.modules, 'rembg', types.SimpleNamespace(remove=lambda im, session: Image.fromarray(outs[session])))
+    a, i, scores = prep.best_alpha(Image.new('RGB', (100, 100)), ['bad', 'good'])
+    assert i == 1 and scores[1] < scores[0] and a.max() == 255
+
+
+def test_find_heads_separates_joined_figures():
+    import numpy as np
+    from stillstage.prep import find_heads
+    m = np.zeros((400, 800), np.uint8)
+    m[200:400, 50:750] = 1          # a joined body / table band
+    m[60:200, 120:220] = 1          # tall figure's head and shoulders
+    m[130:200, 560:640] = 1         # shorter figure (a cat) far to the right
+    heads = find_heads(m)
+    xs = [h[0] + h[2] / 2 for h in heads]
+    assert any(100 < x < 240 for x in xs) and any(540 < x < 660 for x in xs)
+    assert all(h[1] < 200 for h in heads)
+
+
+def test_wide_tall_group_is_not_a_prop(tmp_path, monkeypatch):
+    import numpy as np, sys, types
+    from PIL import Image
+    from stillstage import prep
+    src = tmp_path / 's.png'; Image.fromarray(np.zeros((300, 600, 3), np.uint8)).save(src)
+    def remove(img, session=None):
+        a = np.zeros((300, 600), np.uint8); a[20:290, 40:560] = 255   # wide, but 90% of the height
+        return Image.fromarray(np.dstack([np.array(img), a]))
+    monkeypatch.setitem(sys.modules, 'rembg', types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: None))
+    sc = prep.prepare(str(src), str(tmp_path / 'o'))
+    assert sc['actors'][0]['prop'] is False and sc['actors'][0]['heads']

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stillstage"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turn still pictures and a shot list into a moving, captioned first cut: cutout motion, camera moves, lip-sync to vocals, frame-exact assembly and automatic checks."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -37,4 +37,4 @@ include = ["stillstage*"]
 stillstage = ["blender/*.py", "rig/*.json"]
 
 [tool.pytest.ini_options]
-markers = ["blender: needs Blender, ffmpeg and the cutout model (slow)"]
+markers = ["blender: neutral integration tests needing Blender and FFmpeg (slow; no cutout model)"]

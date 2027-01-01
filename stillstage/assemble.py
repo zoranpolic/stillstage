@@ -22,25 +22,108 @@ def title_card(text, frames, out_png, out_mp4, fps=24, res=1080, font_path=None,
     return out_mp4
 
 
-def join_exact(parts, out, fps=24, res=1080):
-    """Decode every part and pipe raw frames into one encoder: the output has exactly the sum of the parts' frames.
-    (The ffmpeg concat demuxer can drop or duplicate a frame at joins when timestamps round.)"""
+def transition_spec(value):
+    """Normalize an incoming transition; frame budgets never overlap shot boundaries."""
+    if value is None or value == 'cut':
+        return ('cut', 0)
+    if not isinstance(value, dict) or set(value) != {'type', 'frames'}:
+        raise ValueError('transition must be cut or {type, frames}')
+    kind, frames = value['type'], value['frames']
+    if kind not in ('dissolve', 'dip-to-black'):
+        raise ValueError('unknown transition type')
+    minimum = 3 if kind == 'dip-to-black' else 2
+    if type(frames) is not int or frames < minimum:
+        raise ValueError(f'{kind} transition needs at least {minimum} integer frames')
+    return kind, frames
+
+
+def validate_transitions(transitions, frame_counts):
+    if len(transitions) != len(frame_counts):
+        raise ValueError('one transition is required per part')
+    normalized = [transition_spec(t) for t in transitions]
+    for i, (kind, duration) in enumerate(normalized):
+        if duration and i == 0:
+            raise ValueError('first part has no preceding frame for a transition')
+        if duration > frame_counts[i]:
+            raise ValueError(f'part {i}: transition exceeds incoming frame budget')
+    return normalized
+
+
+def _transition_frame(previous, incoming, kind, index, duration, width, height):
+    import numpy as np
+    # Blend in YUV with limited-range black, preserving neutral chroma.
+    old = np.frombuffer(previous, dtype=np.uint8).astype(np.float32)
+    new = np.frombuffer(incoming, dtype=np.uint8).astype(np.float32)
+    t = index / (duration - 1)
+    if kind == 'dissolve':
+        mixed = old * (1 - t) + new * t
+    else:
+        midpoint = (duration - 1) // 2
+        black = np.full(old.shape, 128, dtype=np.float32)
+        black[:width * height] = 16
+        if index <= midpoint:
+            weight = index / midpoint
+            mixed = old * (1 - weight) + black * weight
+        else:
+            weight = (index - midpoint) / (duration - 1 - midpoint)
+            mixed = black * (1 - weight) + new * weight
+    return np.rint(mixed).clip(0, 255).astype(np.uint8).tobytes()
+
+
+def join_exact(parts, out, fps=24, res=1080, transitions=None):
+    """Join without shortening: transitions replace the incoming shot's first N frames.
+
+    Dissolves start at the preceding final frame and end at incoming frame N-1.
+    Dip-to-black additionally visits full black. No preceding frames are removed.
+    """
+    parts = list(parts)
+    normalized = [('cut', 0)] * len(parts)
+    if transitions is not None:
+        import json
+        counts = []
+        for p in parts:
+            result = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                                     '-count_frames', '-show_entries', 'stream=nb_read_frames',
+                                     '-of', 'json', p], check=True, capture_output=True, text=True)
+            counts.append(int(json.loads(result.stdout)['streams'][0]['nb_read_frames']))
+        normalized = validate_transitions(transitions, counts)
     RW, RH = res * 16 // 9, res
     fsz = RW * RH * 3 // 2
     enc = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{RW}x{RH}', '-r', str(fps),
                             '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', out], stdin=subprocess.PIPE)
-    for p in parts:
-        dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', p, '-vf', f'scale={RW}:{RH}', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
-                               stdout=subprocess.PIPE)
-        while True:
-            buf = dec.stdout.read(fsz)
-            if len(buf) < fsz:
-                break
-            enc.stdin.write(buf)
-        dec.wait()
-    enc.stdin.close()
-    if enc.wait() != 0:
-        raise RuntimeError('encoder failed')
+    previous = None
+    try:
+        for p, (kind, duration) in zip(parts, normalized):
+            dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', p, '-vf', f'scale={RW}:{RH}', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
+                                   stdout=subprocess.PIPE)
+            anchor, index = previous, 0
+            try:
+                while True:
+                    buf = dec.stdout.read(fsz)
+                    if not buf:
+                        break
+                    if len(buf) != fsz:
+                        raise RuntimeError('decoder returned a partial frame')
+                    if index < duration:
+                        buf = _transition_frame(anchor, buf, kind, index, duration, RW, RH)
+                    enc.stdin.write(buf)
+                    previous, index = buf, index + 1
+                if dec.wait() != 0:
+                    raise RuntimeError('decoder failed')
+            finally:
+                dec.stdout.close()
+                if dec.poll() is None:
+                    dec.kill()
+                    dec.wait()
+        enc.stdin.close()
+        if enc.wait() != 0:
+            raise RuntimeError('encoder failed')
+    finally:
+        if not enc.stdin.closed:
+            enc.stdin.close()
+        if enc.poll() is None:
+            enc.kill()
+            enc.wait()
     return out
 
 
@@ -56,17 +139,41 @@ def wrap(d, text, f, width):
     return '\n'.join(lines)
 
 
-def caption_png(text, path, res=1080, font_path=None):
+def caption_geometry(text, res=1080, font_path=None, position='top'):
+    """Shared panel geometry for placement checks and drawing (inclusive bounds)."""
+    if position not in ('top', 'bottom'):
+        raise ValueError("caption position must be top or bottom")
+    RW, RH = res * 16 // 9, res
+    if RH < 64:
+        raise ValueError('caption resolution must be at least 64')
+    d = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
+    size = max(1, RH // 15)
+    while True:
+        f = font(size, font_path)
+        body = wrap(d, text, f, RW * 0.84)
+        bb = d.multiline_textbbox((0, 0), body, font=f, spacing=10)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        if tw + 60 < RW and th + 44 < RH - 2 * int(RH * 0.035):
+            break
+        if size == 1:
+            raise ValueError('caption text cannot fit the frame')
+        size -= 1
+    x0 = (RW - tw) // 2 - 30
+    y0 = int(RH * 0.035)
+    if position == 'bottom':
+        y0 = RH - 1 - y0 - (th + 44)
+    return {'panel': (x0, y0, x0 + tw + 60, y0 + th + 44),
+            'origin': (x0 + 30 - bb[0], y0 + 18 - bb[1]),
+            'body': body, 'font': f}
+
+
+def caption_png(text, path, res=1080, font_path=None, position='top'):
     RW, RH = res * 16 // 9, res
     im = Image.new('RGBA', (RW, RH), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    f = font(RH // 15, font_path)
-    body = wrap(d, text, f, RW * 0.84)
-    bb = d.multiline_textbbox((0, 0), body, font=f, spacing=10)
-    tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    x0, y0 = (RW - tw) // 2 - 30, int(RH * 0.035)
-    d.rounded_rectangle((x0, y0, x0 + tw + 60, y0 + th + 44), radius=18, fill=(252, 247, 232, 238), outline=(70, 50, 35, 255), width=3)
-    d.multiline_text((x0 + 30, y0 + 18), body, font=f, fill=(45, 32, 25, 255), spacing=10)
+    g = caption_geometry(text, res, font_path, position)
+    d.rounded_rectangle(g['panel'], radius=18, fill=(252, 247, 232, 238), outline=(70, 50, 35, 255), width=3)
+    d.multiline_text(g['origin'], g['body'], font=g['font'], fill=(45, 32, 25, 255), spacing=10)
     im.save(path)
     return path
 
@@ -77,7 +184,7 @@ def finish(raw, out, total, captions, workdir, fps=24, res=1080, audio=None, fon
     inputs, filt, last = ['-i', raw], [], '0:v'
     os.makedirs(workdir, exist_ok=True)
     for k, c in enumerate(caps):
-        p = caption_png(c['text'], os.path.join(workdir, f'cap{k:03d}.png'), res, font_path)
+        p = caption_png(c['text'], os.path.join(workdir, f'cap{k:03d}.png'), res, font_path, position=c.get('caption_pos', 'top'))
         inputs += ['-i', p]
         filt.append(f"[{last}][{k + 1}:v]overlay=0:0:enable='between(n,{c['start']},{min(c['end'], total) - 1})'[v{k}]")
         last = f'v{k}'

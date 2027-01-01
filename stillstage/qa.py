@@ -1,5 +1,5 @@
 """Automatic checks on a finished cut: frame clock, black edges, and cutout smears."""
-import glob, json, os, subprocess
+import glob, json, os, subprocess, time
 import numpy as np
 from .util import count_frames
 
@@ -72,6 +72,7 @@ def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
     for i, (s, c) in enumerate(zip(shots, clips)):
         if s.get('kind', 'still') != 'still' or not c:
             continue
+        qa_started = time.perf_counter()
         src = cv2.imread(s['src'])
         worst = (0.0, None, None, None)
         for q in samples:
@@ -88,6 +89,7 @@ def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
                 cv2.rectangle(f, (int(x) * B, int(y) * B), (int(x) * B + B, int(y) * B + B), (0, 0, 255), 2)
             row['image'] = os.path.join(out_dir, f'{i:03d}-{s["name"]}.jpg')
             cv2.imwrite(row['image'], cv2.resize(f, (960, 540)))
+        row['qa_s'] = time.perf_counter() - qa_started
         rows.append(row)
     rep = {'threshold_pct': threshold, 'flagged': [r['shot'] for r in rows if r['flag']], 'shots': rows}
     with open(os.path.join(out_dir, 'smear-report.json'), 'w') as fh:

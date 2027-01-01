@@ -1,0 +1,4 @@
+image,seconds,frames,caption,preset,name
+art/scene1.png,2,,A quiet start,push,opening
+art/scene2.png,,48,A wider view,panR,middle
+art/scene3.png,2,,The final scene,hold,ending
