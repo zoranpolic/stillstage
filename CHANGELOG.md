@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
+
+A model-free storyboard preview, and quieter idle cutout threads.
+
+- `cut --storyboard` and `quick --storyboard` make a model-free preview of order, timing and captions: each still is shown whole over a blurred copy of itself, captions sit beside the picture, and no cutout model, matte or layer is touched. It does not animate the actors in stills (imported footage plays), is never release-quality, and keeps its parts in their own folder. A storyboard refuses a folder that holds a draft or normal cut, and a draft or normal cut refuses a storyboard's folder. Rig and talking shots are refused before any output. On one Mac, the 81-shot test film's storyboard took about 13 s from nothing.
+- With a rembg whose `new_session` accepts `sess_opts`, cutout sessions turn off onnxruntime's idle-thread spinning, which only changes how idle threads wait. Older rembg versions keep the default. The report's `inference_spinning` reads the setting back from each session and notes when the default was kept; `STILLSTAGE_ORT_SPINNING=1` keeps onnxruntime's default.
 
 ## 0.6.1
 

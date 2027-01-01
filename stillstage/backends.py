@@ -187,6 +187,7 @@ class LocalBackend:
                         sessions.value = _limit_inference(prep._session(self.model, accel=accel) if accel else
                                                           prep._session(self.model), INFER_CONCURRENCY)
                         self.inference_provider_priority = _providers(sessions.value)
+                        self.inference_spinning = prep.spin_settings(sessions.value)
                 shot = shots[indexes[0]]
                 fill = prep.DRAFT_FILL_SCALE if getattr(self, 'draft', False) else prep.FILL_SCALE
                 prep.prepare(shot['src'], directory, sessions.value, shot.get('overrides'), overwrite=True,

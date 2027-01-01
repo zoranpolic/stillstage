@@ -58,7 +58,8 @@ def test_cut_keeps_its_public_signature():
     from stillstage import cut
     params = inspect.signature(cut.cut).parameters
     assert list(params) == ['spec_path', 'out', 'backend', 'workers', 'res', 'limit', 'font_path', 'smear',
-                            'renderer', 'changed', 'draft']
+                            'renderer', 'changed', 'draft', 'storyboard']
+    assert params['storyboard'].default is False
     assert params['backend'].default == 'local' and params['limit'].default == 0 and params['smear'].default is True
     assert params['draft'].default is False and params['workers'].default is None
     assert inspect.signature(cut._cut).parameters.keys() == params.keys()

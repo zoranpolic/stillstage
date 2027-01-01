@@ -30,6 +30,8 @@ def main(argv=None):
     q.add_argument('--total', type=float, default=None, help='total seconds, split evenly')
     q.add_argument('--fps', type=int, default=24)
     q.add_argument('--draft', action='store_true', help='540p ultrafast preview (see cut --draft)')
+    q.add_argument('--storyboard', action='store_true',
+                   help='model-free layout/timing preview in out/storyboard (see cut --storyboard)')
     q.add_argument('--overwrite', action='store_true', help='replace an existing out/shots.json')
     e = sub.add_parser('export', help='explicit rendered clips -> editor timeline, EDL and SRT')
     e.add_argument('shots'); e.add_argument('clips', help='JSON list of rendered clip paths, relative to this file')
@@ -44,6 +46,9 @@ def main(argv=None):
     c.add_argument('--limit', type=int, default=0, help='only the first N shots')
     c.add_argument('--changed', action='store_true', help='reuse verified unchanged local still and imported clips; report reused/rendered indexes')
     c.add_argument('--draft', action='store_true', help='540p fast2d ultrafast preview; skips post-render smear only')
+    c.add_argument('--storyboard', action='store_true',
+                   help='model-free 540p preview of order, timing and captions: each still shown whole, no actor '
+                        'motion, no cutouts; not release-quality')
     c.add_argument('--font'); c.add_argument('--no-smear', action='store_true')
 
     p = sub.add_parser('prep', help='still -> actor layers + clean plate')
@@ -98,6 +103,9 @@ def main(argv=None):
         watch(a.shots, a.out, res=a.res, backend=a.backend, poll=a.poll, debounce=a.debounce)
         return 0
     if a.cmd == 'quick':
+        if a.draft and a.storyboard:
+            print('quick: choose --draft or --storyboard, not both', file=sys.stderr)
+            return 2
         from pathlib import Path
         from .plan import plan_dir
         from .cut import cut
@@ -116,9 +124,10 @@ def main(argv=None):
                                    key=str.casefold) if folder.is_dir() else None}
         # A folder holding only an earlier quick draft (its plan, draft/ and the shared matting/) is ours:
         # cut again from that plan, so a normal cut after a draft reuses the draft's model mattes.
-        follow_on = (not a.overwrite and out.is_dir() and (out / 'draft' / 'report.json').is_file()
+        follow_on = (not a.overwrite and out.is_dir()
+                     and any((out / d / 'report.json').is_file() for d in ('draft', 'storyboard'))
                      and shots.is_file()
-                     and {p.name for p in out.iterdir()} <= {'shots.json', 'draft', 'matting', 'quick.json'})
+                     and {p.name for p in out.iterdir()} <= {'shots.json', 'draft', 'storyboard', 'matting', 'quick.json'})
         if follow_on:
             try:
                 before = json.loads((out / 'quick.json').read_text())
@@ -147,14 +156,14 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(f'quick: {exc}', file=sys.stderr)
             return 2
-        target = out / 'draft' if a.draft else out
+        target = out / 'storyboard' if a.storyboard else (out / 'draft' if a.draft else out)
         target.mkdir(exist_ok=True)
         import os
         saved = os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR')
         if not saved:   # draft and normal share out/matting (an empty value counts as unset)
             os.environ['STILLSTAGE_ALPHA_CACHE_DIR'] = str(out / 'matting')
         try:
-            report = cut(str(shots), str(target), draft=a.draft)
+            report = cut(str(shots), str(target), draft=a.draft, storyboard=a.storyboard)
         finally:
             if saved is None:
                 os.environ.pop('STILLSTAGE_ALPHA_CACHE_DIR', None)
@@ -186,7 +195,8 @@ def main(argv=None):
             print(json.dumps(spec['music_timing']))
     elif a.cmd == 'cut':
         from .cut import cut
-        rep = cut(a.shots, a.out, a.backend, a.workers, a.res, a.limit, a.font, not a.no_smear, a.renderer, changed=a.changed, draft=a.draft)
+        rep = cut(a.shots, a.out, a.backend, a.workers, a.res, a.limit, a.font, not a.no_smear, a.renderer, changed=a.changed, draft=a.draft,
+                  storyboard=a.storyboard)
         print(json.dumps(rep, indent=1))
         return 0 if rep['clock_ok'] and not rep['dark_top_frames'] and not rep['dark_bottom_frames'] else 1
     if a.cmd == 'prep':

@@ -10,6 +10,7 @@ and want to see the film *move* before spending days or credits on full animatio
 ```bash
 stillstage quick art/ out/ --music song.wav            # plan + cut: out/first-cut.mp4
 stillstage quick art/ out/ --music song.wav --draft    # 540p preview, faster
+stillstage quick art/ out/ --music song.wav --storyboard   # order/timing check in seconds, no models
 ```
 
 The song sets the length, cuts move to a nearby rise in loudness, each shot's camera move is chosen from its picture, and
@@ -47,7 +48,7 @@ The walkthrough's five-minute estimate covers setup after dependencies are insta
 ## Documentation
 
 - [Getting started and troubleshooting](docs/getting-started.md)
-- [Working fast: drafts, watch and changed-shot re-cuts](docs/fast-edits.md)
+- [Working fast: storyboards, drafts, watch and changed-shot re-cuts](docs/fast-edits.md)
 - [Shot lists, camera presets and cutout overrides](docs/shot-list.md)
 - [CSV planning, transitions and preserving source composition](docs/planning.md)
 - [Rigs and rough lip-sync](docs/rigs.md)

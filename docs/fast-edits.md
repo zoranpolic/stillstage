@@ -1,8 +1,22 @@
-# Working fast: drafts, watch and changed-shot re-cuts
+# Working fast: storyboards, drafts, watch and changed-shot re-cuts
 
 A first cut is rarely the last one. This page is the quickest route from stills to a film you are happy
 with, and what each step costs. Times below were measured on one 10-core Apple M1 Max with an 81-shot,
 6-minute test film (68 stills, 13 clips, 68 captions); they are observations, not guarantees.
+
+## 0. Check order and timing with a storyboard (optional)
+
+```
+stillstage quick art/ out/ --music song.wav --storyboard
+```
+
+A storyboard runs no cutout model at all. Each still is shown whole, centred over a blurred copy of
+itself, held for exactly its shot's frames, with captions in a band below the picture. It answers "are the
+shots in the right order, for the right length, with the right words?" in seconds: the test film's
+storyboard took about 13 s from nothing. It does not animate the actors in stills (imported footage plays as
+normal), says nothing about final framing, and is never release-quality. It goes to `out/storyboard/`, so a later draft or full cut of the same folder
+still starts from the same plan. Rig and talking shots are not supported in a storyboard and are refused
+before anything is written.
 
 ## 1. Start with a draft
 

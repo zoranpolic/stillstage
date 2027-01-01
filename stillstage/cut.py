@@ -67,38 +67,68 @@ def _loadavg():
         return None
 
 
+def _report_mode(out):
+    """The mode a folder's report.json records, or None without a readable one."""
+    try:
+        with open(os.path.join(out, 'report.json')) as f:
+            mode = json.load(f).get('mode')
+    except (OSError, ValueError, AttributeError):
+        return None
+    return mode if isinstance(mode, str) else None
+
+
 def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None,
-        changed=False, draft=False):
+        changed=False, draft=False, storyboard=False):
     """Cut a film from a shot list and return its report. On a terminal, stderr shows a live progress line."""
     progress.start(prepared=0, rendered=0)
     try:
         return _cut(spec_path, out, backend=backend, workers=workers, res=res, limit=limit, font_path=font_path,
-                    smear=smear, renderer=renderer, changed=changed, draft=draft)
+                    smear=smear, renderer=renderer, changed=changed, draft=draft, storyboard=storyboard)
     finally:
         progress.done()
 
 
-def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False):
+def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False,
+         storyboard=False):
     # None means normal1080/fast2d, or fixed540/fast2d with draft. Explicit conflicts reject.
+    if storyboard and (draft or changed or backend != 'local' or renderer is not None or res not in (None, 540)):
+        raise ValueError('storyboard is its own mode: no --draft, --changed, backend, renderer or resolution options')
     if draft and (res not in (None, 540) or renderer not in (None, 'fast2d') or backend != 'local'):
         raise ValueError('draft requires local fast2d at540p')
-    res = (540 if draft else 1080) if res is None else res
-    renderer = renderer or 'fast2d'
-    if draft:
+    res = (540 if draft or storyboard else 1080) if res is None else res
+    renderer = 'storyboard' if storyboard else (renderer or 'fast2d')
+    light = draft or storyboard   # lighter encode settings
+    if light:
         smear = False
     t0 = time.perf_counter()
     load_start = _loadavg()
     stages = {}
     shot_timings = {}
     out = os.path.abspath(out)
-    os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
+    if storyboard:
+        from . import storyboard as storyboard_mod
+        storyboard_mod.check_output_folder(out)   # a preview never overwrites another mode's final or report
+    elif _report_mode(out) == 'storyboard':
+        raise ValueError(f'{out} holds a storyboard; choose another folder for a draft or normal cut')
+    parts_dir = os.path.join(out, 'storyboard-clips' if storyboard else 'clips')
+    if not storyboard:
+        os.makedirs(parts_dir, exist_ok=True)   # a storyboard makes its folder only after its shots are checked
     spec = load_spec(spec_path)
     fps = spec.get('fps', 24)
     shots = spec['shots'][:limit] if limit else spec['shots']
     spec['shots'] = shots
     validate(spec)
 
-    be = backends.load(backend, workers=workers, renderer=renderer)
+    if storyboard:
+        bad = storyboard_mod.unsupported(shots)
+        if bad:   # before any output, and before any model path could be reached
+            raise ValueError('storyboard shows stills and clips only; unsupported: ' +
+                             ', '.join(f'{n} ({k})' for n, k in bad))
+        spec['caption_layout'] = 'gutter'   # captions beside the picture, never over it
+        os.makedirs(parts_dir, exist_ok=True)
+        be = storyboard_mod.StoryboardBackend(workers=workers)
+    else:
+        be = backends.load(backend, workers=workers, renderer=renderer)
     if draft:
         be.draft = True
     progress.total('rendered', sum(1 for s in shots if s.get('kind', 'still') == 'still'))
@@ -113,10 +143,12 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         from .clip_cache import ImportedClipCache
         imported_cache = ImportedClipCache()
     def render_other(i, s):
-        o = os.path.join(out, 'clips', f'{i:03d}-{s["name"]}.mp4')
+        o = os.path.join(parts_dir, f'{i:03d}-{s["name"]}.mp4')
         item_start = time.perf_counter()
         cache_hit = None
-        if s['kind'] == 'clip':
+        if s['kind'] == 'clip' and storyboard:
+            path = storyboard_mod.render_clip(s, o, fps, res)   # whole source, never cropped
+        elif s['kind'] == 'clip':
             if imported_cache is None:
                 path = clips.render_clip(s, o, fps, res)
             else:
@@ -137,9 +169,8 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     # Imported clips, talking and rig shots render alongside the still backend instead of after it.
     from concurrent.futures import ThreadPoolExecutor
     # Only the local backend is known to leave non-still shots to us; others render them after, as before.
-    overlap = type(be) is backends.LocalBackend
+    overlap = type(be) is backends.LocalBackend or getattr(be, 'renderer', None) == 'storyboard'
     others = [(i, s) for i, s in enumerate(shots) if s.get('kind', 'still') != 'still']
-    os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = {i: pool.submit(render_other, i, s) for i, s in others} if overlap else {}
         try:
@@ -229,17 +260,18 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     tf = spec['title']['frames'] if spec.get('title') else 0
     stage_start = time.perf_counter()
     if tf:
-        parts.append(assemble.title_card(spec['title']['text'], tf, os.path.join(out, 'title.png'),
-                                         os.path.join(out, 'clips', 'title.mp4'), fps, res, font_path))
+        parts.append(assemble.title_card(spec['title']['text'], tf,
+                                         os.path.join(parts_dir if storyboard else out, 'title.png'),
+                                         os.path.join(parts_dir, 'title.mp4'), fps, res, font_path))
     stages['title_s'] = time.perf_counter() - stage_start
     parts += paths
     total = tf + sum(s['frames'] for s in shots)
     stage_start = time.perf_counter()
     transitions = ([None] if tf else []) + [s.get('transition') for s in shots]
     join_options = {'transitions': transitions} if any(transitions) else {}
-    if draft:
+    if light:
         join_options['encode_preset'] = 'ultrafast'
-    finish_options = dict(({'encode_preset': 'ultrafast', 'crf': assemble.DRAFT_FINISH_CRF} if draft else {}),
+    finish_options = dict(({'encode_preset': 'ultrafast', 'crf': assemble.DRAFT_FINISH_CRF} if light else {}),
                           **({'caption_layout': 'gutter'} if caption_mode == 'gutter' else {}),
                           **({'gutter_windows': gutter_windows} if gutter_windows else {}))
     # No intermediate raw.mp4: joined frames go straight into the finishing encoder (one encode).
@@ -267,6 +299,10 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         'workers': getattr(be, 'workers', None), 'infer_concurrency': backends.INFER_CONCURRENCY if type(be) is backends.LocalBackend else None,
         'single_encode': True, 'draft_accel': (os.environ.get('STILLSTAGE_DRAFT_ACCEL', '').strip().lower() or None) if draft else None,
         'inference_provider_priority': getattr(be, 'inference_provider_priority', None),
+        'inference_spinning': getattr(be, 'inference_spinning', None),
+        'mode': 'storyboard' if storyboard else ('draft' if draft else 'normal'),
+        **({'storyboard': {'models': 'none', 'framing': 'whole source over its own blur', 'captions': 'gutter',
+                           'shows': 'order, timing and captions only', 'release_ready': False}} if storyboard else {}),
         'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
         'out': final, 'shots': len(shots), 'frames': total, 'film_seconds': round(total / fps, 3),
         'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),

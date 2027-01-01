@@ -25,13 +25,71 @@ def _session(model=','.join(DEFAULT_MODELS), accel=None):
     differ slightly from CPU, so the matte cache keys them apart (providers are part of the model identity).
     Any failure keeps the CPU session.
     """
-    from rembg import new_session
     names = [m.strip() for m in str(model).split(',') if m.strip()]
     # CPU by default: same masks on every machine, and no waiting on a busy macOS Neural Engine compiler.
-    sessions = [new_session(m, providers=['CPUExecutionProvider']) for m in names]
+    sessions = [_new_session(m, ['CPUExecutionProvider']) for m in names]
     if accel == 'coreml':
         _accelerate_coreml(sessions)
     return sessions[0] if len(sessions) == 1 else sessions
+
+
+SPIN_KEYS = ('session.intra_op.allow_spinning', 'session.inter_op.allow_spinning')
+
+
+def _new_session(name, providers):
+    """A rembg session with onnxruntime's idle-thread spinning turned off. Spinning changes only how idle
+    threads wait, never the results; with several prep workers sharing the cores it burns CPU the other
+    workers need. Uses rembg's sess_opts argument where new_session accepts it; an older rembg
+    without it keeps onnxruntime's default, and the reason is recorded (spin_settings reports it).
+    STILLSTAGE_ORT_SPINNING=1 keeps onnxruntime's default."""
+    import inspect
+    from rembg import new_session
+    if os.environ.get('STILLSTAGE_ORT_SPINNING', '').strip() == '1':
+        return new_session(name, providers=providers)
+    try:
+        import onnxruntime as ort
+    except ImportError:   # no onnxruntime to configure; rembg decides
+        return new_session(name, providers=providers)
+    try:
+        accepts = 'sess_opts' in inspect.signature(new_session).parameters
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        options = ort.SessionOptions()
+        if 'OMP_NUM_THREADS' in os.environ:   # as rembg.new_session does when it makes the options itself
+            options.inter_op_num_threads = int(os.environ['OMP_NUM_THREADS'])
+            options.intra_op_num_threads = int(os.environ['OMP_NUM_THREADS'])
+        for key in SPIN_KEYS:
+            options.add_session_config_entry(key, '0')
+        return new_session(name, providers=providers, sess_opts=options)
+    session = new_session(name, providers=providers)   # older rembg: its own options, default spinning
+    session._stillstage_spin_note = 'default kept: rembg new_session has no sess_opts'
+    return session
+
+
+def spin_settings(sessions):
+    """Read back the idle-thread spinning settings from each actual onnxruntime session ('0' = off,
+    None = onnxruntime default, which spins)."""
+    found = []
+    for sess in (sessions if isinstance(sessions, list) else [sessions]):
+        inner = getattr(sess, 'inner_session', None)
+        try:
+            options = inner.get_session_options()
+            values = {}
+            for key in SPIN_KEYS:
+                try:
+                    values[key] = options.get_session_config_entry(key)
+                except RuntimeError as exc:
+                    # onnxruntime's own wording for an entry that was never set: that means its default
+                    if str(exc).strip() == f'SessionOptions does not have configuration with key: {key}':
+                        values[key] = None
+                    else:
+                        values[key] = {'error': type(exc).__name__, 'message': str(exc)[:200]}
+        except Exception as exc:
+            values = {'error': type(exc).__name__}
+        note = getattr(sess, '_stillstage_spin_note', None)
+        found.append({'model': getattr(sess, 'model_name', None), **values, **({'note': note} if note else {})})
+    return found
 
 
 def _accelerate_coreml(sessions, timeout=None):
