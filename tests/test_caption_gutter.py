@@ -1,3 +1,4 @@
+import shutil
 import json
 from pathlib import Path
 import pytest
@@ -85,6 +86,7 @@ def test_readable_font_cannot_reduce_picture_below_half_height():
         assemble.gutter_geometry([{'text': text}])
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_per_cue_gutter_windows_scale_only_listed_frames(tmp_path):
     import subprocess
     import numpy as np

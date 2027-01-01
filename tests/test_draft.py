@@ -1,3 +1,4 @@
+import shutil
 import json
 from pathlib import Path
 import pytest
@@ -82,6 +83,7 @@ def test_fill_plate_scales_only_masked_pixels_and_full_scale_is_plain_telea():
     assert half.shape == bgr.shape and np.array_equal(half[mask == 0], bgr[mask == 0])
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_draft_fuses_join_and_finish_into_one_encode(tmp_path):
     import subprocess, json
     from stillstage import assemble, qa
@@ -99,6 +101,7 @@ def test_draft_fuses_join_and_finish_into_one_encode(tmp_path):
     assert qa.clock(out, 48)['clock_ok']
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_dark_edges_one_pass_finds_top_and_bottom_separately(tmp_path):
     import subprocess
     from stillstage import qa
@@ -111,6 +114,7 @@ def test_dark_edges_one_pass_finds_top_and_bottom_separately(tmp_path):
     assert 23 <= r['dark_top_frames'] <= 25 and 23 <= r['dark_bottom_frames'] <= 26
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_fused_join_stops_at_film_length_with_audio(tmp_path):
     import subprocess
     from stillstage import assemble, qa

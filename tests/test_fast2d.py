@@ -1,3 +1,4 @@
+import shutil
 import math
 import numpy as np
 import pytest
@@ -50,6 +51,7 @@ def test_custom_backend_factory_without_renderer_still_loads(tmp_path, monkeypat
     assert backends.load('old_backend_mod:make', workers=2, renderer='fast2d') == ('ok', 2)
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_frames_grabs_several_frames_in_one_pass(tmp_path, monkeypatch):
     import subprocess
     from stillstage import qa
@@ -115,6 +117,7 @@ def test_show_through_reports_revealed_fill_without_calling_it_through(tmp_path)
     assert r['through_pct'] == 0.0 and r['revealed_pct'] > 0.0
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_review_sheet_lists_fallbacks_and_skips_when_nothing_to_review(tmp_path):
     import subprocess
     from stillstage.review import review_sheet
@@ -130,6 +133,7 @@ def test_review_sheet_lists_fallbacks_and_skips_when_nothing_to_review(tmp_path)
     assert out and (tmp_path / 'r.jpg').stat().st_size > 1000
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
 def test_caption_sheet_one_tile_per_caption(tmp_path):
     import subprocess
     import cv2
