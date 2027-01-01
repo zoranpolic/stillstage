@@ -430,7 +430,7 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         'mode': 'storyboard' if storyboard else ('draft' if draft else 'normal'),
         **({'storyboard': {'models': 'none', 'framing': 'whole source over its own blur', 'captions': 'gutter',
                            'shows': 'order, timing and captions only', 'release_ready': False}} if storyboard else {}),
-        'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
+        'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'warp_interpolation': ('linear' if draft else 'cubic') if renderer == 'fast2d' else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
         'out': final, 'shots': len(shots), 'frames': total, 'film_seconds': round(total / fps, 3),
         'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),
         'machine': {'cpus': os.cpu_count(), 'load_avg_1m_start': load_start, 'load_avg_1m_end': _loadavg()},

@@ -60,7 +60,17 @@ def _premultiply(src_rgba):
     return premult
 
 
-def _over(dst, premult, m, out_w, out_h):
+INTERPOLATION = {'cubic': 2, 'linear': 1}   # cv2.INTER_CUBIC / INTER_LINEAR; drafts use linear
+
+
+def _flag(plan):
+    interp = plan.get('interp', 'cubic')
+    if not isinstance(interp, str) or interp not in INTERPOLATION:
+        raise ValueError(f'unknown interpolation {interp!r}; choose from {tuple(INTERPOLATION)}')
+    return INTERPOLATION[interp]
+
+
+def _over(dst, premult, m, out_w, out_h, flag=2):
     """Warp a premultiplied layer by m into a region of dst (float32 RGB, in place), alpha-over."""
     import cv2
     h, w = premult.shape[:2]
@@ -75,23 +85,28 @@ def _over(dst, premult, m, out_w, out_h):
     shifted[0, 2] -= x0
     shifted[1, 2] -= y0
     # Interpolate premultiplied colours so invisible RGB cannot tint edges.
-    layer = cv2.warpAffine(premult, shifted, (x1 - x0, y1 - y0), flags=cv2.INTER_CUBIC,
+    layer = cv2.warpAffine(premult, shifted, (x1 - x0, y1 - y0), flags=flag,
                            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-    # contiguous OpenCV ops: bicubic overshoot is clamped to 0..alpha (premultiplied colour <= alpha)
-    b, g, r, alpha = cv2.split(cv2.max(layer, 0.0))
-    alpha = cv2.min(alpha, 1.0)
-    cap = alpha * 255.0
-    rgb = cv2.merge([cv2.min(b, cap), cv2.min(g, cap), cv2.min(r, cap)])
-    inv = 1.0 - alpha
+    if flag == INTERPOLATION['cubic']:
+        # bicubic overshoot is clamped to 0..alpha (premultiplied colour <= alpha); bilinear cannot overshoot
+        b, g, r, alpha = cv2.split(cv2.max(layer, 0.0))
+        alpha = cv2.min(alpha, 1.0)
+        cap = alpha * 255.0
+        rgb = cv2.merge([cv2.min(b, cap), cv2.min(g, cap), cv2.min(r, cap)])
+    else:
+        b, g, r, alpha = cv2.split(layer)
+        rgb = cv2.merge([b, g, r])
+    inv = cv2.subtract(1.0, alpha)
     roi = dst[y0:y1, x0:x1]
-    roi *= cv2.merge([inv, inv, inv])
-    roi += rgb
+    # OpenCV arithmetic on contiguous arrays, written back once: faster than NumPy on the strided view
+    roi[...] = cv2.add(cv2.multiply(roi, cv2.merge([inv, inv, inv])), rgb)
 
 
 
 def frames(plan):
     """Yield output frames (uint8 RGB, res*16/9 x res) for a motion plan."""
     import cv2
+    flag = _flag(plan)
     W = plan['W']
     out_h = int(plan['res'])
     out_w = out_h * 16 // 9
@@ -110,17 +125,18 @@ def frames(plan):
         actors.append((_premultiply(img[y0:y1, x0:x1]), a['base'], shift))
     for f, cam in enumerate(plan['camera']):
         cm = _camera_matrix(W, cam, out_w, out_h)
-        frame = cv2.warpAffine(plate_rgb, cm, (out_w, out_h), flags=cv2.INTER_CUBIC,
+        frame = cv2.warpAffine(plate_rgb, cm, (out_w, out_h), flags=flag,
                                borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
         for k, (img, base, shift) in enumerate(actors):
             if img is not None:
                 m = _compose(_compose(cm, _actor_matrix(base, plan['motion'][k][f])), shift)
-                _over(frame, img, m, out_w, out_h)
+                _over(frame, img, m, out_w, out_h, flag)
         yield cv2.convertScaleAbs(frame)   # rounds and saturates to uint8
 
 
 def render_plan(plan, out=None, crf=16, preset='veryfast'):
     """Encode the plan's frames to an H.264 MP4 at plan['fps']; returns the output path."""
+    _flag(plan)   # refuse a bad setting before ffmpeg opens (and truncates) the output
     out = out or plan['out']
     out_h = int(plan['res'])
     out_w = out_h * 16 // 9

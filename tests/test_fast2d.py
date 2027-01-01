@@ -146,3 +146,63 @@ def test_caption_sheet_one_tile_per_caption(tmp_path):
                                                                            'gutter': True}], str(tmp_path / 's.jpg'))
     img = cv2.imread(out)
     assert img.shape[1] == 2 * 320 and img.shape[0] == 22 + 180
+
+
+# --- draft interpolation ---
+
+def _gradient_plan(tmp_path, **extra):
+    W, H = 320, 180
+    yy, xx = np.mgrid[0:H, 0:W]
+    plate = np.dstack([(xx * 255 // W), (yy * 255 // H), ((xx + yy) % 256), np.full((H, W), 255)]).astype(np.uint8)
+    plate[::7] = 0                                                    # sharp lines: cubic and linear differ
+    actor = np.zeros((H, W, 4), np.uint8); actor[60:120, 140:180] = (255, 0, 0, 255)
+    Image.fromarray(plate).save(tmp_path / 'plate.png'); Image.fromarray(actor).save(tmp_path / 'a.png')
+    return dict({'W': W, 'H': H, 'fps': 24, 'frames': 1, 'res': 180,
+                 'plate': str(tmp_path / 'plate.png'), 'actors': [{'png': str(tmp_path / 'a.png'), 'base': [160, 120]}],
+                 'camera': [[161.3, 90.7, 1.13]], 'motion': [[(0.1, 1.02, 1.02, 3.3)]]}, **extra)
+
+
+def test_default_interpolation_is_cubic(tmp_path):
+    plan = _gradient_plan(tmp_path)
+    assert np.array_equal(next(fast2d.frames(plan)), next(fast2d.frames(dict(plan, interp='cubic'))))
+
+
+def test_linear_interpolation_differs_slightly(tmp_path):
+    plan = _gradient_plan(tmp_path)
+    cubic = next(fast2d.frames(plan)).astype(int)
+    linear = next(fast2d.frames(dict(plan, interp='linear'))).astype(int)
+    assert not np.array_equal(cubic, linear)
+    assert np.abs(cubic - linear).mean() < 8
+
+
+def test_unknown_interpolation_is_refused(tmp_path):
+    with pytest.raises(ValueError, match='unknown interpolation'):
+        next(fast2d.frames(_gradient_plan(tmp_path, interp='nearest')))
+
+
+def test_render_shot_passes_interp_to_fast2d_only(tmp_path, monkeypatch):
+    import json
+    from stillstage import motion
+    seen = {}
+    monkeypatch.setattr(motion, 'build_plan', lambda *a, **k: {'W': 1})
+    monkeypatch.setattr(fast2d, 'render_plan', lambda plan, out, **k: seen.update(plan=plan) or out)
+    (tmp_path / 'scene.json').write_text(json.dumps({}))
+    motion.render_shot(str(tmp_path), 4, 'x.mp4', interp='linear')
+    assert seen['plan']['interp'] == 'linear'
+    motion.render_shot(str(tmp_path), 4, 'x.mp4')
+    assert 'interp' not in seen['plan']
+    with pytest.raises(ValueError, match='fast2d renderer only'):
+        motion.render_shot(str(tmp_path), 4, 'x.mp4', renderer='blender', interp='linear')
+
+
+@pytest.mark.parametrize('bad', ['nearest', 2, ['linear'], None])
+def test_bad_interpolation_refused_before_ffmpeg_starts(tmp_path, monkeypatch, bad):
+    import subprocess
+    plan = _gradient_plan(tmp_path, interp=bad)
+    out = tmp_path / 'existing.mp4'
+    out.write_bytes(b'keep me')
+    launched = []
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: launched.append(a) or pytest.fail('ffmpeg launched'))
+    with pytest.raises(ValueError, match='unknown interpolation'):
+        fast2d.render_plan(plan, str(out))
+    assert not launched and out.read_bytes() == b'keep me'

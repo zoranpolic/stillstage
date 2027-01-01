@@ -8,6 +8,12 @@ def _run(tmp_path, source, shot=None):
     return b
 
 
+def _memos(tmp_path):
+    """The folder's own memo and its shared copy beside the alpha cache (out/matting/gate without a cache dir)."""
+    return (sorted((tmp_path/'out'/'layers').glob('*/gate-*.json')) +
+            sorted((tmp_path/'out'/'matting'/'gate').glob('*.json')))
+
+
 def _fake(monkeypatch, result):
     calls = []
     def scan(*a, **kw):
@@ -57,9 +63,10 @@ def test_unreadable_memo_is_recomputed(tmp_path, monkeypatch):
     source, _ = setup_backend(tmp_path, monkeypatch, low_stats())
     calls = _fake(monkeypatch, {'through_pct': 0., 'revealed_pct': 0., 'frame': 0})
     _run(tmp_path, source)
-    memos = list((tmp_path/'out'/'layers').glob('*/gate-*.json'))
-    assert len(memos) == 1
-    memos[0].write_text('{broken')
+    memos = _memos(tmp_path)
+    assert len(memos) == 2
+    for memo in memos:
+        memo.write_text('{broken')
     later = _run(tmp_path, source)
     assert len(calls) == 2 and later.timings[0]['gate_reused'] is False
     replaced = _run(tmp_path, source)
@@ -109,8 +116,8 @@ def test_invalid_memos_are_recomputed_and_replaced(tmp_path, monkeypatch, memo):
     source, _ = setup_backend(tmp_path, monkeypatch, low_stats())
     calls = _fake(monkeypatch, {'through_pct': 0., 'revealed_pct': 0., 'frame': 0})
     first = _run(tmp_path, source)
-    path = next((tmp_path/'out'/'layers').glob('*/gate-*.json'))
-    path.write_text(_json.dumps(memo))   # json writes NaN/Infinity tokens, which load back as floats
+    for path in _memos(tmp_path):
+        path.write_text(_json.dumps(memo))   # json writes NaN/Infinity tokens, which load back as floats
     later = _run(tmp_path, source)
     assert len(calls) == 2 and later.timings[0]['gate_reused'] is False
     assert later.risks[0] == first.risks[0]
@@ -167,3 +174,32 @@ def test_possible_outcomes_are_kept_with_derived_gate(tmp_path, memo, gated):
     path = tmp_path/'gate.json'
     path.write_text(_json.dumps(memo))
     assert backends._read_gate_memo(str(path), 24)['gated'] is gated
+
+
+def test_a_new_output_folder_reuses_the_shared_memo(tmp_path, monkeypatch):
+    monkeypatch.setenv('STILLSTAGE_ALPHA_CACHE_DIR', str(tmp_path/'cache'))
+    source, _ = setup_backend(tmp_path, monkeypatch, low_stats())
+    calls = _fake(monkeypatch, {'through_pct': 0., 'revealed_pct': 3., 'frame': 0})
+    first = _run(tmp_path, source)
+    computed = len(calls)
+    b = backends.LocalBackend(workers=1)
+    b.render_stills([{'name': 'x', 'src': str(source), 'frames': 24}], str(tmp_path/'elsewhere'))
+    assert len(calls) == computed and b.timings[0]['gate_reused'] is True
+    assert b.risks[0] == first.risks[0] and b.contexts[0]['motion_scale'] == first.contexts[0]['motion_scale']
+
+
+def test_the_shared_memo_is_keyed_on_content_not_paths(tmp_path, monkeypatch):
+    from PIL import Image
+    monkeypatch.setenv('STILLSTAGE_ALPHA_CACHE_DIR', str(tmp_path/'cache'))
+    source, _ = setup_backend(tmp_path, monkeypatch, low_stats())
+    calls = _fake(monkeypatch, {'through_pct': 0., 'revealed_pct': 0., 'frame': 0})
+    _run(tmp_path, source)
+    real_prepare = backends.prep.prepare
+    def prepare_other_actor(source_path, directory, *a, **kw):   # same names, different actor pixels
+        real_prepare(source_path, directory, *a, **kw)
+        Image.new('RGBA', (160, 90), (200, 10, 10, 255)).save(os.path.join(directory, 'actor.png'))
+    import os
+    monkeypatch.setattr(backends.prep, 'prepare', prepare_other_actor)
+    b = backends.LocalBackend(workers=1)
+    b.render_stills([{'name': 'x', 'src': str(source), 'frames': 24}], str(tmp_path/'elsewhere'))
+    assert len(calls) == 2 and b.timings[0]['gate_reused'] is False

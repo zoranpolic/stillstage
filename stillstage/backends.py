@@ -239,6 +239,25 @@ class LocalBackend:
                           'safe': shot.get('safe', 'auto'), 'smear': bool(smear),
                           'code': _package_code_identity(), 'libraries': _pixel_library_versions()})
 
+    def _shared_gate_key(self, probe, scene, shot, smear):
+        """The gate key with every input file named by its content instead of its path, so the same shot
+        prepared into another output folder finds the memo kept beside the alpha cache."""
+        read = {}   # within this one key, a file named in both plan and scene is read once
+        def view(item):
+            if isinstance(item, str) and os.path.isabs(item) and os.path.isfile(item):
+                if item not in read:
+                    read[item] = sha16(item)
+                return ['file', read[item]]
+            if isinstance(item, dict):
+                return {key: view(value) for key, value in item.items()}
+            if isinstance(item, (list, tuple)):
+                return [view(value) for value in item]
+            return item
+        return sha16_str({'gate': 'shared-1', 'plan': view(probe), 'scene': view(scene),
+                          'source': view(os.path.abspath(scene.get('source') or shot['src'])),
+                          'safe': shot.get('safe', 'auto'), 'smear': bool(smear),
+                          'code': _package_code_identity(), 'libraries': _pixel_library_versions()})
+
     def _render_one(self, i, shot, directory, out_dir, fps, res, force=False, smear=False):
         render_started = time.perf_counter()
         with open(os.path.join(directory, 'scene.json')) as fh:
@@ -247,22 +266,29 @@ class LocalBackend:
         decision = risk_decision(stats, safe=shot.get('safe', 'auto'), smear=smear)
         through, motion_scale = None, 1.0
         gate_file, gate_failed, gate_reused, gate_memo_error = None, False, False, None
+        shared_file = None
         if not decision['fallback'] and shot.get('safe', 'auto') == 'auto' and scene.get('actors'):
             # The gate is a pure function of its inputs, so its result is kept beside the layers under a
             # key of every input it reads; unchanged shots then skip about a second of pixel comparison.
             try:
                 probe0 = motion.build_plan(scene, directory, shot['frames'], os.devnull, shot.get('preset'), fps, res)
                 gate_file = os.path.join(directory, 'gate-' + self._gate_key(probe0, scene, directory, shot, smear) + '.json')
+                shared_dir = os.path.join(os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or os.path.join(out_dir, 'matting'),
+                                          'gate')
+                shared_file = os.path.join(shared_dir, self._shared_gate_key(probe0, scene, shot, smear) + '.json')
             except Exception:   # noqa: BLE001 - no key means no reuse; the gate below decides as before
-                gate_file = None
+                gate_file = shared_file = None
+            memo = None
             if gate_file and os.path.isfile(gate_file):
                 memo = _read_gate_memo(gate_file, shot['frames'])
-                if memo is not None:
-                    through, motion_scale = memo['through'], memo['motion_scale']
-                    if memo['gated']:
-                        decision = risk_decision(stats, safe='auto', smear=True)
-                        decision['reasons'] = list(decision.get('reasons', [])) + ['show_through']
-                    gate_file, gate_reused = None, True   # reused: nothing to write
+            if memo is None and shared_file and os.path.isfile(shared_file):
+                memo = _read_gate_memo(shared_file, shot['frames'])   # the same shot measured in another folder
+            if memo is not None:
+                through, motion_scale = memo['through'], memo['motion_scale']
+                if memo['gated']:
+                    decision = risk_decision(stats, safe='auto', smear=True)
+                    decision['reasons'] = list(decision.get('reasons', [])) + ['show_through']
+                gate_file, shared_file, gate_reused = None, None, True   # reused: nothing to write
         if (not decision['fallback'] and shot.get('safe', 'auto') == 'auto' and scene.get('actors')
                 and not gate_reused):
             # Pre-render gate: if the filled plate would visibly show, go straight to camera-only.
@@ -296,6 +322,13 @@ class LocalBackend:
                         break
             if gate_file and not gate_failed:
                 gate_memo_error = _write_gate_memo(gate_file, {'through': through, 'motion_scale': motion_scale})
+                if shared_file:
+                    try:
+                        os.makedirs(os.path.dirname(shared_file), exist_ok=True)
+                        gate_memo_error = (_write_gate_memo(shared_file, {'through': through, 'motion_scale': motion_scale})
+                                           or gate_memo_error)
+                    except OSError as exc:
+                        gate_memo_error = f'{type(exc).__name__}: {exc}'
         decision['show_through'] = through
         decision['motion_scale'] = motion_scale if not decision['fallback'] else None
         used = directory
@@ -320,24 +353,34 @@ class LocalBackend:
                                  shot.get('preset'), fps, res, scale)
         if getattr(self, 'draft', False):
             plan['encode_profile'] = 'draft-ultrafast'
-        def cache_identity(strong=False):
-            base = sha16_str({'plan': plan, 'scene': sha16(os.path.join(used, 'scene.json')),
-                'plate': sha16(plan['plate']),
-                'renderer': [self.renderer, sha16(motion.renderer_file(self.renderer))],
-                'planner': sha16(motion.__file__)})
+            if self.renderer == 'fast2d':
+                plan['interp'] = 'linear'   # ~40% faster warps; ~40 dB from cubic, not visible at draft size
+        def cache_identity(strong=False, h=sha16):
+            base = sha16_str({'plan': plan, 'scene': h(os.path.join(used, 'scene.json')),
+                'plate': h(plan['plate']),
+                'renderer': [self.renderer, h(motion.renderer_file(self.renderer))],
+                'planner': h(motion.__file__)})
             if not strong:
                 return base
-            return sha16_str({'base': base, 'runtime': {name: sha16(path) for name,path in
+            return sha16_str({'base': base, 'runtime': {name: h(path) for name,path in
                 [('prep',prep.__file__),('risk',risk.__file__),('qa',qa.__file__),
                  ('motion',motion.__file__),('presets',presets.__file__),
                  ('backend',__file__),('renderer',motion.renderer_file(self.renderer))]},
-                'actors': {a['png']:sha16(a['png']) for a in selected_scene.get('actors',[])},
-                'source':sha16(shot['src']), 'safe':shot.get('safe','auto'),
+                'actors': {a['png']:h(a['png']) for a in selected_scene.get('actors',[])},
+                'source':h(shot['src']), 'safe':shot.get('safe','auto'),
                 'overrides':shot.get('overrides'),
-                'mask_content': {key:sha16(os.path.join(os.path.dirname(os.path.abspath(shot['src'])), value))
+                'mask_content': {key:h(os.path.join(os.path.dirname(os.path.abspath(shot['src'])), value))
                     for key,value in (shot.get('overrides') or {}).items()
                     if key in prep.MASK_KEYS and value is not None}})
-        stamp, strong_stamp = cache_identity(), cache_identity(strong=True)
+        # One fresh read of each input, taken after the gate and immediately before the cache decision, serves
+        # both stamps; the strong stamp is computed first so a hit is never accepted on older reads than before.
+        read_now = {}
+        def read_once(path):
+            if path not in read_now:
+                read_now[path] = sha16(path)
+            return read_now[path]
+        strong_stamp = cache_identity(strong=True, h=read_once)
+        stamp = cache_identity(h=read_once)
         receipt = output + '.cache.json'
         cached = None
         if os.path.isfile(receipt):
@@ -351,6 +394,8 @@ class LocalBackend:
             extra = {} if self.renderer == 'fast2d' else {'renderer': self.renderer}   # defaults stay implicit
             if getattr(self, 'draft', False):
                 extra['encode_preset'] = 'ultrafast'
+            if plan.get('interp'):
+                extra['interp'] = plan['interp']
             if scale != 1.0:
                 extra['motion_scale'] = scale
             motion.render_shot(used, shot['frames'], output, shot.get('preset'), fps, res, self.blender, **extra)

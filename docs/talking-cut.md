@@ -41,12 +41,16 @@ written:
 - `source_sha256`: the SHA-256 of the still the patch was made for, so an approved patch cannot be reused
   on a changed image of the same size. The source is hashed and decoded from one read, and those pixels
   are the ones rendered.
+- `mouth_smile` (optional, 0 to 1, default 0): curves the shapes into an upturned smile, for a
+  character whose own closed mouth smiles. At 0 the shapes are straight, as before.
 - `mouth_colors` (optional): `{"line": [r, g, b], "inside": [r, g, b]}`.
 
-`strength` belongs to the warp and is refused here. REST and MBP show the artwork's own closed mouth
+`strength` belongs to the warp and is refused here; likewise the drawn-only settings (`clean_patch`,
+`clean_patch_sha256`, `mouth_colors`, `mouth_smile`) are refused on a warp shot rather than ignored. REST and MBP show the artwork's own closed mouth
 exactly. E, AI and O replace the masked pixels with the clean patch and draw one shape (a wide slit, an
 open oval, a small round) centred in the box and clipped to the mask. Pixels outside the mask are
-unchanged. Whether the old mouth disappears depends on the patch: whoever makes it must check that the
+unchanged. Leave out of the mask any feature that should stay still between poses, such as a chin line below the
+mouth, so only the mouth changes. Whether the old mouth disappears depends on the patch: whoever makes it must check that the
 whole original mouth lies under its opaque part, which the tool cannot verify. The shapes are not fitted
 to the face and have no teeth or tongue. Nothing turns this mode on automatically. It is illustrated
 animation driven by a supplied track, not recovered facial motion or checked lip-sync: phonemes and
@@ -61,3 +65,42 @@ diagnostic does not establish believable speech, anatomy or performance.
 
 The integration test runs two talking shots and one caption through the real `cut` path on a small
 procedural test image. It checks plumbing and frame counts, not how convincing the speech looks.
+
+### Make a clean patch from a manual mask
+
+`stillstage mouth-patch face.png --box 120,180,48,32 --mask mouth-mask.png --out clean-mouth.png`
+
+This model-free helper replaces the manually masked pixels with the median RGB of
+opaque pixels in a three-pixel square ring around the mask. It is a flat-color
+repair aid, not recovered skin texture or automatic mouth detection. Inspect the
+patch on the source face before using it: cover the whole old mouth, and avoid
+including facial hair or unrelated features in the sampling ring. One flat color
+only suits a small mask: over a mask big enough to hold an open mouth it shows as
+a visible block wherever the skin is shaded.
+
+`--fill strokes` is for that case. Inside the mask it repaints only the old
+mouth's lines: pixels darker than the masked skin's median luminance by 30, grown
+by two pixels, are inpainted (OpenCV TELEA) from nearby skin, while every other
+masked pixel keeps its source color and shading. Dark areas outside the mask, such
+as a moustache or hair, are replaced with skin color before inpainting so they
+cannot bleed in. Leave out of the mask any line that should stay, such as a chin
+line below the mouth. If no dark stroke is found it refuses rather than guess. It also refuses a source that is not fully opaque
+within 12 pixels of the box, since hidden color under transparent pixels would steer
+the repair. The dark-line rule is a heuristic, not mouth detection: a beard or
+shadow inside an overbroad mask would be repainted too, so keep the mask to the
+mouth and inspect the result.
+
+The mask must have the box's exact size and be strictly binary. For 1/L/RGB
+images, white means replace and black means preserve. For RGBA masks, **alpha**
+255 means replace and alpha 0 means preserve; RGB is ignored. A fully opaque
+RGBA black-and-white image therefore selects the whole box and is refused.
+Soft, empty, or all-four-edge-touching masks are refused, as are out-of-image
+boxes, nonopaque pixels being replaced, or fewer than four opaque ring samples.
+
+The PNG contains copied source RGB outside the mask, median fill inside it, and
+exactly the binary mask as alpha. The command prints the source, mask and patch
+SHA-256 values and `shot_fields` to merge into an existing drawn-mouth shot;
+keep its existing name, duration and pose track. Verification remains manual.
+The destination must be new and its parent must exist. Without `--out`, the
+helper uses `<source-stem>-mouth-patch.png` beside the source. It never overwrites
+an existing destination, source or mask.

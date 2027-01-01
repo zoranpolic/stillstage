@@ -1,4 +1,7 @@
 import json
+import os
+
+import pytest
 from pathlib import Path
 from PIL import Image
 from stillstage import backends
@@ -67,3 +70,44 @@ def test_smear_fallback_forces_original_once(tmp_path, monkeypatch):
     be.rerender_safe(0,shots,str(tmp_path/'out'),24,1080)
     assert calls == [(24,1),(24,0)]
     assert 'smear_detected' in be.risk_report()[0]['reasons']
+
+
+@pytest.mark.parametrize('changed', ['plate.png', 'actor.png'])
+def test_input_changed_during_render_publishes_no_cache_receipt(tmp_path, monkeypatch, changed):
+    src, calls = setup_backend(tmp_path, monkeypatch, low_stats())
+    def render(directory, frames, output, *args, **kw):
+        Path(output).write_bytes(b'video')
+        target = Path(directory) / changed                      # an input edited while the shot renders
+        Image.new('RGBA', (160, 90), (9, 9, 9, 255)).save(target)
+    monkeypatch.setattr(backends.motion, 'render_shot', render)
+    be = backends.LocalBackend(workers=1)
+    with pytest.raises(RuntimeError, match='render inputs changed during rendering'):
+        be.render_stills([{'name': 'one', 'src': str(src), 'frames': 24}], str(tmp_path / 'out'))
+    assert not list((tmp_path / 'out').rglob('*.cache.json'))
+
+
+def test_each_pre_render_input_is_read_once_per_shot(tmp_path, monkeypatch):
+    src, calls = setup_backend(tmp_path, monkeypatch, low_stats())
+    seen = []
+    real = backends.sha16
+    monkeypatch.setattr(backends, 'sha16', lambda p: seen.append(os.path.basename(p)) or real(p))
+    be = backends.LocalBackend(workers=1)
+    be.render_stills([{'name': 'one', 'src': str(src), 'frames': 24}], str(tmp_path / 'out'))
+    # folder gate key, shared gate key, one shared read for both cache stamps, then the post-render check
+    assert seen.count('plate.png') == 4 and seen.count('actor.png') == 4
+
+
+def test_input_changed_after_gate_key_is_not_a_cache_hit(tmp_path, monkeypatch):
+    src, calls = setup_backend(tmp_path, monkeypatch, low_stats())
+    be = backends.LocalBackend(workers=1)
+    shot = {'name': 'one', 'src': str(src), 'frames': 24}
+    be.render_stills([shot], str(tmp_path / 'out'))
+    assert len(calls) == 1
+    real = backends.LocalBackend._gate_key
+    def gate_key_then_edit(self, probe, scene, directory, shot, smear):
+        key = real(self, probe, scene, directory, shot, smear)
+        Image.new('RGBA', (160, 90), (9, 9, 9, 255)).save(scene['actors'][0]['png'])   # edited after the gate read
+        return key
+    monkeypatch.setattr(backends.LocalBackend, '_gate_key', gate_key_then_edit)
+    be.render_stills([shot], str(tmp_path / 'out'))
+    assert len(calls) == 2      # the cache stamps read the edited actor, so the old clip is not reused

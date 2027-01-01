@@ -2,9 +2,27 @@
 import argparse, json, sys
 
 
+def _mouth_patch_box(value):
+    try:
+        parts = [int(v.strip()) for v in value.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError("box must be four comma-separated integers: x,y,w,h")
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError("box must be four comma-separated integers: x,y,w,h")
+    return parts
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='stillstage', description='Turn still pictures and a shot list into a moving first cut.')
     sub = ap.add_subparsers(dest='cmd', required=True)
+
+    mp = sub.add_parser('mouth-patch', help='make a model-free clean patch from a binary mouth mask')
+    mp.add_argument('still')
+    mp.add_argument('--box', required=True, type=_mouth_patch_box)
+    mp.add_argument('--mask', required=True)
+    mp.add_argument('--out', help='new PNG path; default: source stem + -mouth-patch.png')
+    mp.add_argument('--fill', choices=('ring-median', 'strokes'), default='ring-median',
+                    help='ring-median: one flat colour over the mask; strokes: inpaint only the dark lines inside the mask, keep other pixels')
 
     doctor = sub.add_parser('doctor', help='check dependencies and existing weights without downloading or running models')
     doctor.add_argument('--json', action='store_true', help='print a machine-readable report')
@@ -84,6 +102,15 @@ def main(argv=None):
 
     sub.add_parser('presets', help='list camera presets')
     a = ap.parse_args(argv)
+
+    if a.cmd == 'mouth-patch':
+        from .mouth_patch import create_patch
+        try:
+            report = create_patch(a.still, a.box, a.mask, a.out, **({'fill': a.fill} if a.fill != 'ring-median' else {}))
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        print(json.dumps(report, indent=2))
+        return 0
 
     if a.cmd == 'doctor':
         from .doctor import inspect_environment, format_text

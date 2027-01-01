@@ -195,7 +195,8 @@ def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
 
     from concurrent.futures import ThreadPoolExecutor
     jobs = [(i, s, c) for i, (s, c) in enumerate(zip(shots, clips)) if s.get('kind', 'still') == 'still' and c]
-    with ThreadPoolExecutor(max(1, min(4, len(jobs)))) as ex:
+    # Each scan waits on its own ffmpeg frame grab; the renders are done by now, so use every core.
+    with ThreadPoolExecutor(max(1, min(os.cpu_count() or 4, len(jobs)))) as ex:
         rows = list(ex.map(lambda job: one(*job), jobs))   # order preserved
     rep = {'threshold_pct': threshold, 'flagged': [r['shot'] for r in rows if r['flag']], 'shots': rows}
     with open(os.path.join(out_dir, 'smear-report.json'), 'w') as fh:

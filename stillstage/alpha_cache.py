@@ -178,6 +178,15 @@ def summary(directory):
 
 def cached_alpha(directory, identity, produce, size):
     """Single-writer atomic cache entry; corrupt entries are quarantined, never trusted."""
+    return _cached_array(directory, identity, produce, (size[1], size[0]), 'alpha', 'model alpha must be source-sized uint8')
+
+
+def cached_fill(directory, identity, produce, shape):
+    """The same single-writer atomic entry for a filled plate (uint8, shape H x W x 3)."""
+    return _cached_array(directory, identity, produce, tuple(shape), 'fill', 'plate fill must be source-sized uint8 BGR')
+
+
+def _cached_array(directory, identity, produce, shape, field, wrong):
     import fcntl
     encoded = json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()
     key = digest(encoded)
@@ -192,22 +201,22 @@ def cached_alpha(directory, identity, produce, size):
         if target.exists():
             try:
                 with np.load(target, allow_pickle=False) as entry:
-                    alpha = entry['alpha']
+                    alpha = entry[field]
                     manifest = json.loads(str(entry['manifest'].item()))
-                if (alpha.dtype != np.uint8 or alpha.shape != (size[1], size[0])
+                if (alpha.dtype != np.uint8 or alpha.shape != shape
                         or manifest != {'identity': identity, 'sha256': digest(alpha.tobytes())}):
                     raise ValueError('alpha cache validation failed')
                 return alpha.copy()
             except (OSError, ValueError, TypeError, KeyError, EOFError, zipfile.BadZipFile):
                 target.rename(root / (key + '.corrupt-' + str(time.time_ns()) + '.npz'))
         alpha = np.asarray(produce())
-        if alpha.dtype != np.uint8 or alpha.shape != (size[1], size[0]):
-            raise ValueError('model alpha must be source-sized uint8')
+        if alpha.dtype != np.uint8 or alpha.shape != shape:
+            raise ValueError(wrong)
         manifest = {'identity': identity, 'sha256': digest(alpha.tobytes())}
         with tempfile.NamedTemporaryFile(dir=root, suffix='.tmp', delete=False) as temp:
             temp_path = Path(temp.name)
             try:
-                np.savez(temp, alpha=alpha, manifest=json.dumps(manifest, sort_keys=True))
+                np.savez(temp, **{field: alpha}, manifest=json.dumps(manifest, sort_keys=True))
                 temp.flush()
                 os.fsync(temp.fileno())
                 os.replace(temp_path, target)

@@ -10,6 +10,8 @@ paints NEW illustrated pixels, so it needs two things from the artist, checked b
 - ``source_sha256``: the SHA-256 of the source still the patch was made for. A patch approved for one
   image cannot be reused on a changed one of the same size. The source is hashed and decoded from the same
   bytes, and those decoded pixels are the ones rendered.
+- ``mouth_smile`` (optional, 0 to 1, default 0): curves the shapes into an upturned smile, for characters
+  whose own closed mouth smiles.
 - ``mouth_colors`` (optional): ``{"line": [r, g, b], "inside": [r, g, b]}``. The defaults are a dark
   brown line and a deep red inside.
 
@@ -84,13 +86,19 @@ def load(shot, box):
         if name not in DEFAULT_COLORS:
             raise ValueError(f'unknown mouth_colors entry {name!r}')
         colors[name] = _colour(value, name)
+    smile = shot.get('mouth_smile', 0)
+    if isinstance(smile, bool) or not isinstance(smile, (int, float)) or not 0 <= smile <= 1:
+        raise ValueError('mouth_smile must be a number from 0 (straight) to 1 (strongly upturned corners)')
     return {'patch': np.asarray(patch).copy(), 'mask': mask.astype(np.float32) / 255., 'colors': colors,
-            'sha256': digest,
+            'smile': float(smile), 'sha256': digest,
             'source_sha256': shot['source_sha256'].lower() if isinstance(shot.get('source_sha256'), str) else None}
 
 
-def shape_layer(w, h, pose, colors):
-    """RGBA of the drawn opening for one pose, box-sized, anti-aliased by supersampling."""
+def shape_layer(w, h, pose, colors, smile=0.):
+    """RGBA of the drawn opening for one pose, box-sized, anti-aliased by supersampling.
+
+    ``smile`` lifts each column of the shape by ``smile * h/4 * u**2`` (u = -1 at the left end of the shape,
+    0 at its centre, 1 at the right end), curving it into an upturned smile; 0 leaves the shape unchanged."""
     fw, fh = SHAPES[pose]
     s = SUPERSAMPLE
     layer = Image.new('RGBA', (w * s, h * s), (0, 0, 0, 0))
@@ -99,6 +107,17 @@ def shape_layer(w, h, pose, colors):
     left, top = (w * s - ow) // 2, (h * s - oh) // 2
     d.ellipse((left, top, left + ow - 1, top + oh - 1), fill=colors['inside'] + (255,), outline=colors['line'] + (255,),
               width=max(s, round(min(w, h) * .06 * s)))
+    if smile:
+        big = np.asarray(layer)
+        bent = np.zeros_like(big)
+        for col in range(left, left + ow):
+            u = (col + .5 - (left + ow / 2)) / (ow / 2)
+            lift = round(smile * h * s / 4 * u * u)
+            if lift:
+                bent[:h * s - lift, col] = big[lift:, col]
+            else:
+                bent[:, col] = big[:, col]
+        layer = Image.fromarray(bent)
     return np.asarray(layer.resize((w, h), Image.LANCZOS)).astype(np.float32)
 
 
@@ -113,7 +132,7 @@ def frame(image, box, pose, drawn):
     roi = result[y:y + h, x:x + w].astype(np.float32)
     mask = drawn['mask'][..., None]
     clean = roi * (1 - mask) + drawn['patch'].astype(np.float32) * mask
-    layer = shape_layer(w, h, pose, drawn['colors'])
+    layer = shape_layer(w, h, pose, drawn['colors'], drawn.get('smile', 0.))
     a = layer[..., 3:4] / 255. * mask   # the drawing never reaches outside the mask
     out = clean * (1 - a) + layer * a
     out[..., 3] = roi[..., 3]

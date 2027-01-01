@@ -41,7 +41,9 @@ checked by the font coverage report and are not subtitles. Without the option, s
 stillstage quick art/ out/ --music song.wav --draft
 ```
 
-A draft is 540p with a lighter background fill and ultrafast x264 at CRF 20. The test film drafted in about
+A draft is 540p with a lighter background fill, bilinear instead of bicubic still-image warps
+(about 11% lower summed per-shot render time on the test film; no difference was visible in the 540p
+frames compared, though that is a sample, not a guarantee) and ultrafast x264 at CRF 20. The test film drafted in about
 107 s from nothing. Most of that is the one-time cutout of each still, which is cached: later cuts of the
 same stills skip it.
 
@@ -102,7 +104,9 @@ stillstage cut out/shots.json out/ --changed
 The first full-quality cut fills, at full size, the backgrounds that need a painted plate (shots that are
 all forced to the safe camera-only mode keep the original still). That fill is the largest single
 cost; the whole first full-quality cut of the test film took about 190 s once its cutouts were cached
-(256 s from nothing). After that,
+(256 s from nothing). The fills and the pre-render show-through checks are kept beside the cutout cache
+(in its `fill/` and `gate/` folders) and keyed by content, so a full-quality cut of the same stills into
+a new folder reuses them: about 140 s for the test film, with byte-identical output. After that,
 `--changed` re-cuts reuse every shot you did not touch: a caption-only edit took about 44 s at 1080p.
 
 ## What a re-cut still does every time
@@ -110,6 +114,10 @@ cost; the whole first full-quality cut of the test film took about 190 s once it
 Reuse never skips the film-level checks: the frame-count check, the black-edge check and the caption
 sheet run on every cut. Joining the shots into one movie (about 33 s at 1080p for the test film) is a
 single full encode each time; it is what keeps captions and timing frame-exact.
+
+In the draft edit loop this join is most of the wait. Changing one shot's camera move and re-cutting the
+81-shot test film with `--changed` took about 12 s: about 7.5 s joining (about 4.3 s of it the encode
+itself and about 1.4 s the 68 captions), about 2.4 s for the shots and about 1.7 s for the final checks.
 
 Reused results are keyed by their inputs and by the code and libraries that made them, so a relevant
 change (for example upgrading stillstage or its imaging libraries) makes the next re-cut rebuild the

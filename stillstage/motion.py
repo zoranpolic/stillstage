@@ -45,12 +45,16 @@ def renderer_file(renderer):
 
 
 def render_shot(layers_dir, frames, out, preset=None, fps=24, res=1080, blender=None, quiet=True, renderer='fast2d',
-                motion_scale=1.0, encode_preset=None):
+                motion_scale=1.0, encode_preset=None, interp=None):
     if renderer not in RENDERERS:
         raise ValueError(f'unknown renderer {renderer!r}; choose from {RENDERERS}')
     with open(os.path.join(layers_dir, 'scene.json')) as f:
         scene = json.load(f)
     plan = build_plan(scene, layers_dir, frames, out, preset, fps, res, motion_scale)
+    if interp is not None:
+        if renderer != 'fast2d':
+            raise ValueError('interp applies to the fast2d renderer only')
+        plan['interp'] = interp
     if renderer == 'fast2d':
         from . import fast2d
         return fast2d.render_plan(plan, out, **({'preset': encode_preset} if encode_preset else {}))

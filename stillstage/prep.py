@@ -208,6 +208,31 @@ def fill_plate(bgr, mask, scale=FILL_SCALE, radius=15):
     return np.where(mask[..., None] > 0, fill, bgr)
 
 
+def cached_fill_plate(bgr, mask, scale, cache_dir):
+    """fill_plate through an exact content-keyed cache beside the alpha cache (in its fill/ folder).
+
+    The key binds the source pixels, the mask, the scale and radius, fill_plate's own code and the OpenCV and
+    NumPy versions; Telea is deterministic, so a hit returns the bytes a fresh fill would. Without a
+    fingerprintable fill_plate, or for anything but a uint8 H x W x 3 image and a same-sized uint8 mask, the cache
+    is bypassed and the fill runs as before. Equivalence holds for the pinned native OpenCV build, not for a
+    replaced cv2.inpaint."""
+    import cv2
+    from .alpha_cache import cached_fill, call_identity, digest
+    bgr, mask = np.asarray(bgr), np.asarray(mask)
+    if (bgr.dtype != np.uint8 or bgr.ndim != 3 or bgr.shape[2] != 3 or mask.dtype != np.uint8
+            or mask.shape != bgr.shape[:2]):
+        return fill_plate(bgr, mask, scale)   # only the supported uint8 BGR + uint8 mask inputs are cached
+    code = call_identity(fill_plate)
+    if code is None:
+        return fill_plate(bgr, mask, scale)
+    bgr, mask = np.ascontiguousarray(bgr), np.ascontiguousarray(mask)
+    identity = {'kind': 'plate-fill', 'version': 1, 'shape': list(bgr.shape), 'mask_shape': list(mask.shape),
+                'pixels': digest(bgr.tobytes()), 'mask': digest(mask.tobytes()), 'mask_dtype': str(mask.dtype),
+                'scale': float(scale).hex(), 'radius': 15, 'code': code,
+                'libraries': {'cv2': cv2.__version__, 'numpy': np.__version__}}
+    return cached_fill(os.path.join(cache_dir, 'fill'), identity, lambda: fill_plate(bgr, mask, scale), bgr.shape)
+
+
 def matting_provenance(session):
     """Which cutout models and library versions produced this scene: mattes differ across rembg versions."""
     from importlib import metadata
@@ -466,7 +491,8 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=F
     mask[excl] = 0
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     if paint:
-        plate = fill_plate(bgr, mask, fill_scale)
+        plate = (fill_plate(bgr, mask, fill_scale) if alpha_cache_dir is None else
+                 cached_fill_plate(bgr, mask, fill_scale, alpha_cache_dir))
         plate[excl] = bgr[excl]     # excluded areas keep their original pixels exactly
     else:
         plate = bgr.copy()

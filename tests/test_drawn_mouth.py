@@ -261,3 +261,52 @@ def test_watch_fingerprint_follows_the_patch_and_guards_the_output(tmp_path):
     spec.write_text(json.dumps({'fps': 24, 'shots': [dict(shot, clean_patch=str(inside))]}))
     with pytest.raises(ValueError, match='watched inputs must be outside'):
         watch.fingerprint(str(spec), str(tmp_path / 'preview'))   # only the patch lies inside the output
+
+
+# --- mouth_smile: upturned corners for smiling characters ---
+
+def test_smile_zero_is_the_straight_shape():
+    colors = drawn_mouth.DEFAULT_COLORS
+    assert np.array_equal(drawn_mouth.shape_layer(80, 40, 'AI', colors, 0.),
+                          drawn_mouth.shape_layer(80, 40, 'AI', colors))
+
+
+def test_smile_lifts_the_corners_not_the_centre():
+    colors = drawn_mouth.DEFAULT_COLORS
+    flat = drawn_mouth.shape_layer(80, 40, 'E', colors)[..., 3]
+    bent = drawn_mouth.shape_layer(80, 40, 'E', colors, 1.)[..., 3]
+    def top(a, cols):
+        rows = np.nonzero(a[:, cols].max(axis=1) > 128)[0]
+        return rows.min()
+    centre, corner = slice(38, 42), slice(20, 24)
+    assert abs(top(bent, centre) - top(flat, centre)) <= 1
+    assert top(bent, corner) < top(flat, corner) - 2
+
+
+@pytest.mark.parametrize('smile', [-0.1, 1.5, True, 'x', None])
+def test_smile_must_be_a_number_from_0_to_1(tmp_path, smile):
+    with pytest.raises(ValueError, match='mouth_smile'):
+        validate_shot(_shot(tmp_path, mouth_smile=smile))
+
+
+def test_smile_is_accepted_and_rendered(tmp_path):
+    shot = _shot(tmp_path, poses=('E',), mouth_smile=0.6)
+    track, box = validate_shot(shot)
+    render_talking(shot['src'], track, tmp_path / 'f', box)
+    straight = _shot(tmp_path, poses=('E',))
+    t2, _ = validate_shot(straight)
+    render_talking(straight['src'], t2, tmp_path / 'g', box)
+    a = np.asarray(Image.open(tmp_path / 'f' / '000000.png'))
+    b = np.asarray(Image.open(tmp_path / 'g' / '000000.png'))
+    assert not np.array_equal(a, b)
+
+
+@pytest.mark.parametrize('key', ['clean_patch', 'clean_patch_sha256', 'mouth_colors', 'mouth_smile'])
+def test_drawn_only_settings_are_refused_in_warp_mode(tmp_path, key):
+    shot = _shot(tmp_path)
+    value = shot.get(key, 0.5)
+    for k in ('mouth_mode', 'clean_patch', 'clean_patch_sha256', 'source_sha256'):
+        shot.pop(k)
+    shot[key] = value if key != 'mouth_colors' else {'line': [0, 0, 0]}
+    with pytest.raises(ValueError, match='only apply to mouth_mode "drawn"'):
+        validate_shot(shot)

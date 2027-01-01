@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1
+
+Faster full-quality cuts into new folders and faster drafts, with byte-identical full-quality output; a mouth-patch helper and smiling drawn mouths.
+
+- The pre-render show-through check keeps a second copy of its result beside the cutout cache (in `gate/`), keyed on file contents instead of paths, so a new output folder reuses it: on the test film, 57 of 61 checks were reused and their summed time fell from 86 s to 5 s, with identical decisions and output.
+- The filled background behind each still's figures is now cached beside the cutout cache (in its `fill/` folder), keyed on the still's pixels, the fill mask, the fill settings, the fill code and the OpenCV and NumPy versions. A new output folder no longer repeats the fill: on the 81-shot test film, summed preparation time fell from 392 s to 42 s and the full-quality cut from 187 s to 145 s, with byte-identical output. Damaged or altered entries are set aside and refilled, never used.
+- The post-render smear check scans shots with one worker per core instead of four; on the test film that stage fell from about 15 s to about 13 s, with identical results.
+- A re-cut hashes each shot's inputs once for both cache checks instead of twice. The check that refuses to keep a cache entry when an input changes during rendering still re-reads every file, and now has tests, as does an input edited just before the cache decision.
+- Drafts warp still shots' plate and actors with bilinear instead of bicubic interpolation: about 11% lower summed per-shot render time on the 540p test film, with no difference visible in the frames compared. Normal cuts are unchanged. The report records the requested fast2d still-render setting as `draft_profile.warp_interpolation`; imported clips, rigs, talking shots and storyboards are not warped this way.
+- `stillstage mouth-patch STILL --box x,y,w,h --mask MASK` makes the clean patch for drawn mouths from a hand-drawn binary mask and prints the hashes and shot fields to merge. The default fills the mask with one flat color; `--fill strokes` repaints only the old mouth's dark lines and keeps the rest of the skin, for masks large enough to hold an open mouth.
+- Drawn mouths take `"mouth_smile"` (0 to 1) to curve the shapes into an upturned smile for characters whose own mouth smiles; 0, the default, keeps the straight shapes. Drawn-only settings on a warp shot are now refused instead of silently ignored.
+
 ## 0.7.0
 
 Lip-sync from one song-length track, optional drawn mouths for cartoon stills, rig shots and camera-hint labels in storyboards.

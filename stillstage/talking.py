@@ -158,6 +158,9 @@ def pose_window(shot, film_start=None):
     return start, start + frames
 
 
+DRAWN_ONLY = ('clean_patch', 'clean_patch_sha256', 'mouth_colors', 'mouth_smile')
+
+
 def validate_shot(shot, fps=24, film_start=None, expect_sha256=None):
     """Load and validate an explicit talking shot before starting any rendering.
 
@@ -198,6 +201,9 @@ def validate_shot(shot, fps=24, film_start=None, expect_sha256=None):
         box = mouth_box(image, shot.get('mouth_box'))
         track['drawn'] = dict(drawn_mouth.load(shot, box), source=image)   # checked before any output
         return track, box
+    stray = [k for k in DRAWN_ONLY if k in shot]
+    if stray:
+        raise ValueError(f'{", ".join(stray)} only apply to mouth_mode "drawn"; this shot uses the warp')
     with Image.open(shot['src']) as image:
         box = mouth_box(image, shot.get('mouth_box'))
         warp_frame(image, box, poses[0], shot.get('strength', 1.))

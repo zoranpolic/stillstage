@@ -29,6 +29,7 @@ def test_draft_keeps_clock_and_safety_skips_smear(tmp_path,monkeypatch):
     assert observed[0]['encode_preset']=='ultrafast'
     assert all(x['encode_preset']=='ultrafast' for x in enc)
     assert r['frames']==24 and r['draft_profile']['resolution']==540
+    assert observed[0]['interp']=='linear' and r['draft_profile']['warp_interpolation']=='linear'
     assert r['draft_profile']['post_render_smear']=='skipped'
 
 @pytest.mark.parametrize('option,value',[('--res','1080'),('--renderer','blender'),('--backend','other')])
