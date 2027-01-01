@@ -19,6 +19,10 @@ with the better confidence heuristic per still; that score is not segmentation g
 Both models may need separate first-use downloads and cache storage, so allow more time and disk
 space than for u2net alone. Model selection does not guarantee a successful cutout.
 
+Run `stillstage doctor` (or `stillstage doctor --json`) to check executable paths, cutout dependencies,
+registered providers and existing model weights. It never downloads weights or runs inference; a successful
+check does not certify a cutout. Missing items return exit code 1 with suggested fixes.
+
 ## Try the example
 
 ```bash

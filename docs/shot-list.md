@@ -83,14 +83,14 @@ Outlines describe existing cutout estimates, not verified anatomy or segmentatio
 
 `stillstage plan art/ shots.json --total 24` writes a shot list from every still in `art/` (PNG, JPEG or
 WebP, in name order), splitting 24 seconds into exact frames. Use `--seconds 4` for a fixed length per
-still, or `--music song.wav` to split the song's length and snap cuts to its beats. Moves are left out, so
+still, or `--music song.wav` to split the song's length evenly and move each cut to a rise in loudness within three frames (not beat or section detection). Moves are left out, so
 each shot's camera move is chosen from its picture at render time; add captions or moves by editing the
 JSON. In a CSV plan, an empty `preset` also means "choose from the picture".
 
 ## One step: folder (and song) to first cut
 
-`stillstage quick art/ out/ --music song.wav` plans the folder against the song (its length, cuts snapped
-to beats, the song as soundtrack) and cuts it: `out/shots.json`, `out/first-cut.mp4`, `out/report.json` and,
+`stillstage quick art/ out/ --music song.wav` plans the folder against the song (its length, cuts nudged
+to nearby loudness rises, the song as soundtrack) and cuts it: `out/shots.json`, `out/first-cut.mp4`, `out/report.json` and,
 when something needs a look, `out/review-first.jpg`. Without `--music` use `--seconds` or `--total`; `--draft` makes a 540p preview. quick refuses an
 existing `out/shots.json` (it may hold your edits) unless `--overwrite`, and an output folder inside the
 stills folder. Edit `out/shots.json` and run `stillstage cut out/shots.json out/` to refine; unchanged

@@ -2,6 +2,7 @@
 import hashlib
 import importlib
 import json
+import math
 import os
 import threading
 import types
@@ -11,6 +12,83 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from . import motion, prep, progress, risk, presets, qa
 from .risk import risk_decision, stage_original_scene
 from .util import sha16
+
+
+def _finite(value, low, high):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            and low <= value <= high)
+
+
+def _read_gate_memo(path, frames):
+    """A kept gate outcome, or None unless it is exactly something the live gate can produce.
+
+    Only the final measurement and motion scale are kept. Whether it forced camera-only is derived from the
+    measurement, and the decision is always rebuilt by the live code."""
+    try:
+        with open(path) as fh:
+            memo = json.load(fh)
+    except Exception:   # noqa: BLE001 - unreadable: recompute
+        return None
+    if not isinstance(memo, dict) or set(memo) != {'through', 'motion_scale'}:
+        return None
+    scale, through = memo['motion_scale'], memo['through']
+    if not (_finite(scale, 0, 1) and (scale == 1.0 or scale in qa.MOTION_SCALES)):
+        return None
+    if not isinstance(through, dict):   # a successful measurement is always a dict
+        return None
+    damped = scale != 1.0
+    required = {'through_pct', 'revealed_pct', 'frame'} | ({'undamped_revealed_pct'} if damped else set())
+    if set(through) != required:
+        return None
+    if not all(_finite(through[k], 0, 100) for k in required - {'frame'}):
+        return None
+    frame = through['frame']
+    if not (isinstance(frame, int) and not isinstance(frame, bool) and 0 <= frame < frames):
+        return None
+    gated = through['through_pct'] > qa.SHOW_THROUGH_PCT
+    if damped:
+        # Damping only starts when the undamped move revealed too much, and stops at the first scale that
+        # gates, reveals little enough, or is the last one.
+        if through['undamped_revealed_pct'] <= qa.REVEALED_PCT:
+            return None
+        if not gated and through['revealed_pct'] > qa.REVEALED_PCT and scale != qa.MOTION_SCALES[-1]:
+            return None
+    elif not gated and through['revealed_pct'] > qa.REVEALED_PCT:
+        return None   # an undamped, ungated result this revealing would have been damped
+    return {'through': through, 'motion_scale': scale, 'gated': gated}
+
+
+def _write_gate_memo(path, memo):
+    """Best effort: a memo that cannot be written only costs a recomputation next time."""
+    temporary = path + '.tmp-' + uuid.uuid4().hex
+    try:
+        with open(temporary, 'w') as fh:
+            json.dump(memo, fh, allow_nan=False)
+        os.replace(temporary, path)
+        return None
+    except Exception as exc:   # noqa: BLE001 - optional cache write
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        return f'{type(exc).__name__}: {exc}'
+
+
+def _package_code_identity():
+    """Digest of every module in this package. Cached results of safety checks key on all of it, so no
+    missed transitive dependency (the renderer behind the show-through check, say) can reuse a stale decision."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return {name: sha16(os.path.join(here, name)) for name in sorted(os.listdir(here)) if name.endswith('.py')}
+
+
+def _pixel_library_versions():
+    versions = {}
+    for module in ('numpy', 'cv2', 'PIL'):
+        try:
+            versions[module] = getattr(importlib.import_module(module), '__version__', 'unknown')
+        except Exception:   # noqa: BLE001 - absent is part of the identity
+            versions[module] = None
+    return versions
 
 
 def sha16_str(obj):
@@ -93,6 +171,17 @@ class LocalBackend:
             directory = os.path.join(out_dir, 'layers', sha16(shot['src']) + '-' + key)
             dirs[i] = directory
             groups.setdefault(directory, []).append(i)
+        # A group whose every shot is explicitly safe is only ever shown camera-only from the original pixels, so
+        # its plate is not painted. It gets its own directory, so it never shares layers with a painted group;
+        # a group with any auto or unsafe shot keeps the normal fill.
+        unpainted = set()
+        for directory in list(groups):
+            if all(shots[i].get('safe') is True for i in groups[directory]):
+                original = directory + '-original'
+                groups[original] = groups.pop(directory)
+                for i in groups[original]:
+                    dirs[i] = original
+                unpainted.add(original)
         # One model set shared by every prep thread: onnxruntime run() is thread-safe, and one copy of the
         # graphs instead of one per worker saves the loads and the memory.
         sessions = types.SimpleNamespace()
@@ -117,7 +206,8 @@ class LocalBackend:
                 prep.prepare(shot['src'], directory, sessions.value, shot.get('overrides'), overwrite=True,
                              alpha_cache_dir=(os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or
                                               os.path.join(out_dir, 'matting')),
-                             **({} if fill == prep.FILL_SCALE else {'fill_scale': fill, 'png_level': 1}))
+                             png_level=1, **({} if fill == prep.FILL_SCALE else {'fill_scale': fill}),
+                             **({'paint': False} if directory in unpainted else {}))
             elapsed = time.perf_counter() - t0
             with self._timing_lock:
                 for index in indexes:
@@ -154,6 +244,14 @@ class LocalBackend:
         self.layer_dirs = dirs
         return dirs
 
+    def _gate_key(self, probe, scene, directory, shot, smear):
+        source = scene.get('source') or shot['src']
+        return sha16_str({'gate': 3, 'plan': probe, 'scene': sha16(os.path.join(directory, 'scene.json')),
+                          'plate': sha16(probe['plate']), 'source': sha16(source),
+                          'actors': {a['png']: sha16(a['png']) for a in scene.get('actors', [])},
+                          'safe': shot.get('safe', 'auto'), 'smear': bool(smear),
+                          'code': _package_code_identity(), 'libraries': _pixel_library_versions()})
+
     def _render_one(self, i, shot, directory, out_dir, fps, res, force=False, smear=False):
         render_started = time.perf_counter()
         with open(os.path.join(directory, 'scene.json')) as fh:
@@ -161,14 +259,32 @@ class LocalBackend:
         stats = scene.get('alpha_stats', scene.get('risk'))
         decision = risk_decision(stats, safe=shot.get('safe', 'auto'), smear=smear)
         through, motion_scale = None, 1.0
+        gate_file, gate_failed, gate_reused, gate_memo_error = None, False, False, None
         if not decision['fallback'] and shot.get('safe', 'auto') == 'auto' and scene.get('actors'):
+            # The gate is a pure function of its inputs, so its result is kept beside the layers under a
+            # key of every input it reads; unchanged shots then skip about a second of pixel comparison.
+            try:
+                probe0 = motion.build_plan(scene, directory, shot['frames'], os.devnull, shot.get('preset'), fps, res)
+                gate_file = os.path.join(directory, 'gate-' + self._gate_key(probe0, scene, directory, shot, smear) + '.json')
+            except Exception:   # noqa: BLE001 - no key means no reuse; the gate below decides as before
+                gate_file = None
+            if gate_file and os.path.isfile(gate_file):
+                memo = _read_gate_memo(gate_file, shot['frames'])
+                if memo is not None:
+                    through, motion_scale = memo['through'], memo['motion_scale']
+                    if memo['gated']:
+                        decision = risk_decision(stats, safe='auto', smear=True)
+                        decision['reasons'] = list(decision.get('reasons', [])) + ['show_through']
+                    gate_file, gate_reused = None, True   # reused: nothing to write
+        if (not decision['fallback'] and shot.get('safe', 'auto') == 'auto' and scene.get('actors')
+                and not gate_reused):
             # Pre-render gate: if the filled plate would visibly show, go straight to camera-only.
             # Skipped (None) when it cannot run, e.g. missing images; the post-render smear check still applies.
             try:
                 probe = motion.build_plan(scene, directory, shot['frames'], os.devnull, shot.get('preset'), fps, res)
                 through = qa.show_through(probe, scene.get('source') or shot['src'])
             except Exception:   # noqa: BLE001 - advisory pre-check only
-                through = None
+                through, gate_failed = None, True
             if through is not None and through['through_pct'] > qa.SHOW_THROUGH_PCT:
                 decision = risk_decision(stats, safe='auto', smear=True)
                 decision['reasons'] = list(decision.get('reasons', [])) + ['show_through']
@@ -182,6 +298,7 @@ class LocalBackend:
                         damped = qa.show_through(probe, scene.get('source') or shot['src'])
                     except Exception as exc:  # advisory: retain last successful scale/result
                         through = dict(through, damping_error=f'{type(exc).__name__}: {exc}')
+                        gate_failed = True
                         break
                     motion_scale, through = scale, dict(damped, undamped_revealed_pct=undamped)
                     if damped['through_pct'] > qa.SHOW_THROUGH_PCT:
@@ -190,6 +307,8 @@ class LocalBackend:
                         break
                     if damped['revealed_pct'] <= qa.REVEALED_PCT:
                         break
+            if gate_file and not gate_failed:
+                gate_memo_error = _write_gate_memo(gate_file, {'through': through, 'motion_scale': motion_scale})
         decision['show_through'] = through
         decision['motion_scale'] = motion_scale if not decision['fallback'] else None
         used = directory
@@ -258,6 +377,9 @@ class LocalBackend:
             timing = self.timings.setdefault(i, {})
             timing['render_s'] = timing.get('render_s', 0.0) + time.perf_counter() - render_started
             timing['render_cache_hit'] = cache_hit
+            timing['gate_reused'] = gate_reused
+            if gate_memo_error:
+                timing['gate_memo_error'] = gate_memo_error
         self.contexts[i] = plan
         self.risks[i] = {'shot': shot['name'], **decision,
                          'actual_mode': 'camera_only_original' if decision['fallback'] else 'cutout_motion',

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+Faster edit loops and an environment check. Output is unchanged.
+
+- Faster re-cuts after an edit (`--changed`): the pre-render show-through check keeps its measured result beside the layers, keyed by every input it reads (the plan, scene, plate, figures, source still, all package code and the pixel libraries), validated on read and never kept when the check failed; and verified imported video clips are reused too. On the 81-shot test film on one Mac, re-cutting after a one-shot edit went from about 23 s to about 14 s of reported time (about 18 s end to end) with identical decisions and output.
+- Stills whose every shot is marked `safe: true` are only ever shown camera-only from the original, so their background is no longer painted behind the figures. Their layers get a separate directory; a still used by any other shot keeps the normal fill. Output is unchanged.
+- Full-quality cuts write figure PNGs with fast zlib compression (level 1, as drafts already did). Pixels are identical; on 20 test stills writing took about a third of the time and the files were about 55% larger.
+- `stillstage doctor`: read-only environment check (Python, FFmpeg, rembg, onnxruntime and its providers, existing cutout weights, default workers) with a fix for each problem. It never downloads or runs a model.
+- Corrected wording: `quick --music` splits the song evenly and moves each cut to a nearby rise in loudness; it does not detect beats or sections.
+
 ## 0.4.0
 
 Faster drafts and a visible progress line. Default behaviour stays on the CPU.

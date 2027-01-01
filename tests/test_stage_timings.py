@@ -37,7 +37,7 @@ def test_parallel_unique_prep_shares_one_session_and_order(tmp_path, monkeypatch
             created.append(token)
         return token
 
-    def prepare(src, directory, token, overrides, overwrite, alpha_cache_dir=None):
+    def prepare(src, directory, token, overrides, overwrite, alpha_cache_dir=None, png_level=None):
         ident = threading.get_ident()
         assert token is created[0]
         assert overwrite is True
@@ -76,7 +76,7 @@ def test_shared_source_dedup_cache_and_override_separation(tmp_path, monkeypatch
     calls, sessions = [], []
     monkeypatch.setattr(backends.prep, '_session', lambda model: sessions.append(object()) or sessions[-1])
 
-    def prepare(src, directory, session, overrides, overwrite, alpha_cache_dir=None):
+    def prepare(src, directory, session, overrides, overwrite, alpha_cache_dir=None, png_level=None):
         calls.append((src, directory, overrides))
         _write_scene(directory)
 

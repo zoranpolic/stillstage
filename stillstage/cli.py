@@ -6,6 +6,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='stillstage', description='Turn still pictures and a shot list into a moving first cut.')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
+    doctor = sub.add_parser('doctor', help='check dependencies and existing weights without downloading or running models')
+    doctor.add_argument('--json', action='store_true', help='print a machine-readable report')
+
     w = sub.add_parser('watch', help='rebuild serial draft previews when input content changes')
     w.add_argument('shots'); w.add_argument('--out')
     w.add_argument('--res', type=int, default=540); w.add_argument('--backend', default='local')
@@ -22,7 +25,7 @@ def main(argv=None):
 
     q = sub.add_parser('quick', help='folder of stills [+ song WAV] -> planned and cut first-cut.mp4 in one step')
     q.add_argument('folder'); q.add_argument('out')
-    q.add_argument('--music', help='PCM WAV: soundtrack, total length and beat-snapped cuts')
+    q.add_argument('--music', help='PCM WAV: soundtrack, total length, and cuts nudged to nearby loudness rises')
     q.add_argument('--seconds', type=float, default=4.0, help='seconds per still without music')
     q.add_argument('--total', type=float, default=None, help='total seconds, split evenly')
     q.add_argument('--fps', type=int, default=24)
@@ -39,7 +42,7 @@ def main(argv=None):
                    help='still-shot renderer: fast2d (2D compositing, no Blender needed) or blender')
     c.add_argument('--workers', type=int, default=None, help='prep/render threads (default: 6, or fewer on smaller machines)'); c.add_argument('--res', type=int, default=None)
     c.add_argument('--limit', type=int, default=0, help='only the first N shots')
-    c.add_argument('--changed', action='store_true', help='reuse verified unchanged local still clips and report reused/rendered indexes')
+    c.add_argument('--changed', action='store_true', help='reuse verified unchanged local still and imported clips; report reused/rendered indexes')
     c.add_argument('--draft', action='store_true', help='540p fast2d ultrafast preview; skips post-render smear only')
     c.add_argument('--font'); c.add_argument('--no-smear', action='store_true')
 
@@ -71,6 +74,11 @@ def main(argv=None):
     sub.add_parser('presets', help='list camera presets')
     a = ap.parse_args(argv)
 
+    if a.cmd == 'doctor':
+        from .doctor import inspect_environment, format_text
+        report = inspect_environment()
+        print(json.dumps(report) if a.json else format_text(report))
+        return 0 if report['ok'] else 1
     if a.cmd == 'export':
         from pathlib import Path
         from .editor_export import export_editor

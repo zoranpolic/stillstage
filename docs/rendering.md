@@ -29,6 +29,14 @@ The option currently requires the local backend. Default cache behavior is
 unchanged. Safety decisions and smear checks still run; a required safe retry
 renders its corrected clip rather than claiming reuse.
 
+Imported `kind: "clip"` shots also publish a content-verified receipt under `--changed`. Their source and
+optional `after_still` bytes, shot settings (including frame/trim limits), FPS, resolution, renderer/cache
+implementation and FFmpeg executable identity are bound. Unchanged output bytes are verified before reuse;
+legacy outputs without a receipt are rendered once. Inputs and the encoder are checked again before any new
+receipt is published. Normal cuts keep rendering imported clips as before. Talking and rig shots are not
+covered by this cache. Captions, final assembly and QA still run; this is not a complete-cut cache or a
+measured speedup claim. Per-shot `clip_cache_hit` and `changed.reused`/`changed.rendered` record these decisions.
+
 ### Automatic camera moves
 
 A still shot without `preset` gets one from its composition. Faces (estimated head boxes, weighted by size)

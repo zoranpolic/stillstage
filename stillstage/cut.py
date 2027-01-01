@@ -108,11 +108,19 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         if not isinstance(be, backends.LocalBackend):
             raise ValueError('--changed currently requires the local backend')
         be.changed = True
+    imported_cache = None
+    if changed and any(s.get('kind') == 'clip' for s in shots):
+        from .clip_cache import ImportedClipCache
+        imported_cache = ImportedClipCache()
     def render_other(i, s):
         o = os.path.join(out, 'clips', f'{i:03d}-{s["name"]}.mp4')
         item_start = time.perf_counter()
+        cache_hit = None
         if s['kind'] == 'clip':
-            path = clips.render_clip(s, o, fps, res)
+            if imported_cache is None:
+                path = clips.render_clip(s, o, fps, res)
+            else:
+                path, cache_hit = imported_cache.render(s, o, fps, res)
         elif s['kind'] == 'talking':
             from .talking import render_shot
             path = render_shot(s, o, fps=fps, res=res)
@@ -124,7 +132,7 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
             path = rig.render_shot(s, o, fps=fps, res=res)
         else:
             raise RuntimeError(f'unknown shot kind {s["kind"]!r}')
-        return path, time.perf_counter() - item_start
+        return path, time.perf_counter() - item_start, cache_hit
 
     # Imported clips, talking and rig shots render alongside the still backend instead of after it.
     from concurrent.futures import ThreadPoolExecutor
@@ -149,8 +157,12 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
             if paths[i]:
                 future.cancel()
                 continue
-            paths[i], took = future.result()
+            paths[i], took, cache_hit = future.result()
             shot_timings[i] = {'clip_or_rig_s': took}
+            if cache_hit is not None:
+                shot_timings[i]['clip_cache_hit'] = cache_hit
+    if imported_cache is not None:
+        imported_cache.finish()
     for i, s in enumerate(shots):
         if not paths[i]:
             raise RuntimeError(f'backend returned no clip for still shot {s["name"]}')
@@ -260,8 +272,8 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     report['stage_timings'] = stages
     backend_timings = {r['index']: r for r in be.timing_report()} if hasattr(be, 'timing_report') else {}
     if changed:
-        report['changed'] = {'reused': [r['index'] for r in backend_timings.values() if r.get('render_cache_hit')],
-                             'rendered': [r['index'] for r in backend_timings.values() if r.get('render_cache_hit') is False]}
+        report['changed'] = {'reused': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') or shot_timings.get(i, {}).get('clip_cache_hit') is True],
+                             'rendered': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') is False or shot_timings.get(i, {}).get('clip_cache_hit') is False]}
     report['shot_timings'] = [{'index': i, 'shot': shot['name'], **backend_timings.get(i, {}),
                               **shot_timings.get(i, {})} for i, shot in enumerate(shots)]
     report['total_s'] = round(time.perf_counter() - t0, 3)

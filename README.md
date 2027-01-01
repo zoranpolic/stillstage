@@ -12,7 +12,7 @@ stillstage quick art/ out/ --music song.wav            # plan + cut: out/first-c
 stillstage quick art/ out/ --music song.wav --draft    # 540p preview, faster
 ```
 
-The song sets the length, cuts land on beats, each shot's camera move is chosen from its picture, and
+The song sets the length, cuts move to a nearby rise in loudness, each shot's camera move is chosen from its picture, and
 `out/review-first.jpg` shows the frames worth checking. Edit `out/shots.json` (captions, moves, timing) and
 run `stillstage cut out/shots.json out/` to refine; unchanged shots are reused. Under the hood it:
 

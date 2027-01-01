@@ -332,8 +332,11 @@ def retained_background(overrides, size, base=None):
 
 
 def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=False, ring=21, fill_scale=FILL_SCALE, alpha_cache_dir=None,
-            png_level=None):
-    """png_level: zlib level for actor PNGs (None = Pillow's default). Lower is faster and larger; pixels are identical."""
+            png_level=None, paint=True):
+    """png_level: zlib level for actor PNGs (None = Pillow's default). Lower is faster and larger; pixels are identical.
+
+    paint=False writes the original pixels as plate.png instead of filling behind the figures, for layers that
+    are only ever shown camera-only from the original; the scene records plate_painted: false."""
     import cv2
     from PIL import Image
     from rembg import remove
@@ -404,8 +407,11 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=F
     mask[dropped & (keep == 0)] = 0
     mask[excl] = 0
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    plate = fill_plate(bgr, mask, fill_scale)
-    plate[excl] = bgr[excl]         # excluded areas keep their original pixels exactly
+    if paint:
+        plate = fill_plate(bgr, mask, fill_scale)
+        plate[excl] = bgr[excl]     # excluded areas keep their original pixels exactly
+    else:
+        plate = bgr.copy()
     cv2.imwrite(os.path.join(out, 'plate.png'), plate)
     fg = float((a > 8).sum()) or 1.0
     risk = {
@@ -416,6 +422,8 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=F
     scene = {'W': W, 'H': H, 'source': os.path.abspath(path), 'actors': actors, 'risk': risk, 'alpha_stats': alpha_stats}
     scene['framing_extra'] = framing_extras(alphas, keep, excl | framing_excl, min_area)
     scene['matting'] = matting_provenance(sessions)
+    if not paint:
+        scene['plate_painted'] = False
     with open(os.path.join(out, 'scene.json'), 'w') as f:
         json.dump(scene, f, indent=1)
     return scene
