@@ -23,6 +23,12 @@ Run `stillstage doctor` (or `stillstage doctor --json`) to check executable path
 registered providers and existing model weights. It never downloads weights or runs inference; a successful
 check does not certify a cutout. Missing items return exit code 1 with suggested fixes.
 
+Doctor also reports advisory font-file coverage for basic Latin, Serbian Latin letters (`ČĆĐŠŽčćđšž`)
+and a Serbian Cyrillic alphabet sample on the current host. It honors `STILLSTAGE_FONT`, even when that
+choice lacks a sample; a cut using `--font` may choose a different file. Unknown or missing coverage
+prints a warning without changing doctor readiness or its exit code. These cmap checks do not test
+shaping or rendered glyphs, and no font is downloaded or rasterized.
+
 ## Try the example
 
 ```bash
@@ -136,6 +142,13 @@ clones that initially share blocks with the work file; each rebuild writes new b
 history still uses disk. Elsewhere each revision is a full copy. Spec, referenced source,
 mask and JSON dependency content changes trigger builds, including same-size edits.
 Inputs must be outside the preview output directory. Output files are not watched.
+
+`--storyboard` adds a model-free 540p layout/timing storyboard before each real build. Its labelled
+`storyboard-*` revisions and `work-storyboard/` directory are separate from real `preview-*` revisions
+and `work/`. Real builds still use the requested backend/resolution. Storyboards show order, timing and
+captions, not the real motion or release quality. After a stale storyboard the real build waits for stable
+inputs; an unsupported/failed storyboard is reported without suppressing an otherwise valid real build.
+This option is off by default.
 
 Missing or malformed inputs are reported and watched for recovery. A failed build
 is retried only after input content changes. Press Ctrl-C to stop; no daemon is

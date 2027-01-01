@@ -11,7 +11,9 @@ def main(argv=None):
 
     w = sub.add_parser('watch', help='rebuild serial draft previews when input content changes')
     w.add_argument('shots'); w.add_argument('--out')
+    w.add_argument('--font', help='explicit font file, watched by content for captions and titles')
     w.add_argument('--res', type=int, default=540); w.add_argument('--backend', default='local')
+    w.add_argument('--storyboard', action='store_true', help='publish a model-free layout storyboard before each real preview')
     w.add_argument('--poll', type=float, default=1.); w.add_argument('--debounce', type=float, default=1.)
 
     plan = sub.add_parser('plan', help='CSV shot timings, or a folder of stills -> shots.json (no rendering)')
@@ -29,6 +31,7 @@ def main(argv=None):
     q.add_argument('--seconds', type=float, default=4.0, help='seconds per still without music')
     q.add_argument('--total', type=float, default=None, help='total seconds, split evenly')
     q.add_argument('--fps', type=int, default=24)
+    q.add_argument('--font', help='chosen font file for captions and titles; forwarded to cut')
     q.add_argument('--draft', action='store_true', help='540p ultrafast preview (see cut --draft)')
     q.add_argument('--storyboard', action='store_true',
                    help='model-free layout/timing preview in out/storyboard (see cut --storyboard)')
@@ -100,7 +103,12 @@ def main(argv=None):
         return 0
     if a.cmd == 'watch':
         from .watch import watch
-        watch(a.shots, a.out, res=a.res, backend=a.backend, poll=a.poll, debounce=a.debounce)
+        options = dict(res=a.res, backend=a.backend, poll=a.poll, debounce=a.debounce)
+        if a.storyboard:
+            options['storyboard'] = True
+        if a.font is not None:
+            options['font_path'] = a.font
+        watch(a.shots, a.out, **options)
         return 0
     if a.cmd == 'quick':
         if a.draft and a.storyboard:
@@ -116,12 +124,19 @@ def main(argv=None):
         if out.exists() and not out.is_dir():
             print(f'quick: output is not a directory: {out}', file=sys.stderr)
             return 2
+        try:
+            font_path = str(Path(a.font).expanduser().resolve()) if a.font is not None else None
+        except (OSError, RuntimeError, TypeError) as exc:
+            print(f'quick: cannot resolve font path: {exc}', file=sys.stderr)
+            return 2
         shots = out / 'shots.json'
         from .plan import IMAGE_SUFFIXES
         inputs = {'folder': str(folder), 'fps': a.fps, 'seconds': a.seconds, 'total': a.total,
                   'music': str(Path(a.music).resolve()) if a.music else None,
                   'stills': sorted((p.name for p in folder.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES),
                                    key=str.casefold) if folder.is_dir() else None}
+        if font_path is not None:
+            inputs['font'] = font_path
         # A folder holding only an earlier quick draft (its plan, draft/ and the shared matting/) is ours:
         # cut again from that plan, so a normal cut after a draft reuses the draft's model mattes.
         follow_on = (not a.overwrite and out.is_dir()
@@ -134,7 +149,7 @@ def main(argv=None):
             except (OSError, ValueError):
                 before = None
             if before != inputs:
-                print(f'quick: the stills folder or options differ from the draft in {out}; '
+                print(f'quick: the stills folder or options differ from the earlier preview in {out}; '
                       'pass --overwrite to plan again', file=sys.stderr)
                 return 2
         elif shots.exists() and not a.overwrite:
@@ -148,7 +163,7 @@ def main(argv=None):
         try:
             if follow_on:
                 spec = json.load(open(shots))
-                print(f'quick: cutting again from {shots} (kept from the draft)', file=sys.stderr)
+                print(f'quick: cutting again from {shots} (kept from the earlier preview)', file=sys.stderr)
             else:
                 spec = plan_dir(folder, shots, a.fps, seconds=a.seconds, total=a.total, overwrite=a.overwrite,
                                 music=a.music)
@@ -163,7 +178,8 @@ def main(argv=None):
         if not saved:   # draft and normal share out/matting (an empty value counts as unset)
             os.environ['STILLSTAGE_ALPHA_CACHE_DIR'] = str(out / 'matting')
         try:
-            report = cut(str(shots), str(target), draft=a.draft, storyboard=a.storyboard)
+            font_options = {'font_path': font_path} if font_path is not None else {}
+            report = cut(str(shots), str(target), draft=a.draft, storyboard=a.storyboard, **font_options)
         finally:
             if saved is None:
                 os.environ.pop('STILLSTAGE_ALPHA_CACHE_DIR', None)

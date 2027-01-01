@@ -17,7 +17,7 @@ def fake_rembg(monkeypatch):
         a = np.zeros((h, w), np.uint8)
         a[20:80, 20:80] = 255
         return Image.fromarray(np.dstack([np.array(img), a]))
-    mod = types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: None)
+    mod = types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, 'rembg', mod)
     return mod
 
@@ -124,7 +124,7 @@ def test_wide_tall_group_is_not_a_prop(tmp_path, monkeypatch):
     def remove(img, session=None):
         a = np.zeros((300, 600), np.uint8); a[20:290, 40:560] = 255   # wide, but 90% of the height
         return Image.fromarray(np.dstack([np.array(img), a]))
-    monkeypatch.setitem(sys.modules, 'rembg', types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: None))
+    monkeypatch.setitem(sys.modules, 'rembg', types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: types.SimpleNamespace()))
     sc = prep.prepare(str(src), str(tmp_path / 'o'))
     assert sc['actors'][0]['prop'] is False and sc['actors'][0]['heads']
 
@@ -168,3 +168,21 @@ def test_framing_extras_follow_faint_matte_connected_to_a_confident_figure():
     assert len(extras) == 1
     x, y, w, h = extras[0]['bbox']
     assert y <= 62 and y + h >= 278
+
+
+def test_legacy_fake_sessions_are_mutable_with_ort_available(fake_rembg, monkeypatch):
+    """Legacy rembg results accept diagnostics without a real ORT graph."""
+    from stillstage import prep
+    calls=[]
+    def forbidden(*args, **kwargs):
+        calls.append((args,kwargs))
+        raise AssertionError('legacy fixture must not construct ORT options or graph')
+    monkeypatch.setitem(sys.modules,'onnxruntime',types.SimpleNamespace(
+        SessionOptions=forbidden,InferenceSession=forbidden))
+    monkeypatch.delenv('STILLSTAGE_ORT_SPINNING',raising=False)
+    sessions=prep._session()
+    assert len(sessions)==2 and sessions[0] is not sessions[1]
+    assert all(s._stillstage_spin_note=='default kept: rembg new_session has no sess_opts' for s in sessions)
+    sessions[0].neutral_probe='mutable'
+    assert sessions[0].neutral_probe=='mutable' and not hasattr(sessions[1],'neutral_probe')
+    assert calls==[]

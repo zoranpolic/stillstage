@@ -28,6 +28,14 @@ A draft is 540p with a lighter background fill and ultrafast x264 at CRF 20. The
 107 s from nothing. Most of that is the one-time cutout of each still, which is cached: later cuts of the
 same stills skip it.
 
+For a chosen title/caption font, use `stillstage quick pictures/ out/ --storyboard --font /path/to/font.ttf`
+(or `--draft`). Quick records the expanded absolute font path and forwards that same value to the cut.
+Omitting `--font` keeps existing defaults. Adding, removing or changing this option after a quick preview
+requires `--overwrite`, which plans again. To change only the font while preserving an edited plan, use
+`stillstage cut out/shots.json out/refined --font /path/to/font.ttf --changed` instead. Replacing font bytes
+at the same path does not change the CLI option; a follow-on cut reads them afresh. No new font selection
+or fallback policy is introduced.
+
 ## 2. Edit with watch running
 
 ```
@@ -37,6 +45,30 @@ stillstage watch out/shots.json
 Edit `out/shots.json` (captions, camera moves, timing) and save. Each save builds a new preview in its
 own folder, re-rendering only the shots you changed. On the test film, a save after a one-shot edit took
 about 17 s. Earlier previews are never overwritten.
+
+For a model-free layout check before each real preview, opt in with
+`stillstage watch out/shots.json --storyboard`. Each stable edit first publishes a labelled
+`storyboard-*` revision, then the usual `preview-*` draft or normal cut. The storyboard uses its own
+`work-storyboard/` folder at 540p; it does not replace the real preview or share its work cache.
+If inputs change during the storyboard, the real build waits for the next stable input. A failed or
+unsupported storyboard is reported and the real build may still proceed when inputs are unchanged.
+
+To select a font explicitly for both previews, use
+`stillstage watch out/shots.json --storyboard --font /path/to/verified-font.ttf`.
+The font must be readable, valid and outside the preview output folder. Its path and full contents
+are watched: changing it triggers a new revision, including a same-size edit. A font changed during
+a build makes that result stale. An invalid or missing explicit font is rejected before watch starts.
+If the font becomes invalid or missing while watch is running, watch waits for valid input and resumes
+when it is restored, instead of silently switching to a fallback font. Omitting `--font` preserves the existing default selection.
+Without a chosen font (`--font` or `STILLSTAGE_FONT`), each caption and title line uses the first
+common system font that has all of its letters, when one is installed; otherwise the first available
+font (or Pillow's built-in font) is used and some letters may be missing. On macOS, Arial Rounded Bold
+has no Cyrillic and no č, ć, đ or ž, so Serbian text falls back to Arial Bold, while text Arial Rounded
+Bold already covered keeps it. Each cut's `report.json` has an advisory `font_coverage` section that
+checks the selected font files against the displayed text and warns when a chosen font lacks letters
+(see [font coverage report](font-coverage-report.md)); it is a cmap check, not a trace of the glyphs
+drawn. This does not change the system font or promise coverage of every script. Environment/system default
+font files remain outside this explicit-font dependency tracking.
 
 Without watch, the same thing by hand:
 

@@ -77,6 +77,13 @@ def _report_mode(out):
     return mode if isinstance(mode, str) else None
 
 
+def _font_coverage_unknown(error):
+    return {'schema': 1, 'index_base': 0, 'advisory': True, 'status': 'unknown',
+            'method': 'util-cmap-formats4-12-v1', 'fonts': [], 'units': [],
+            'warnings': [{'code': 'font_coverage_check_failed', 'error_type': type(error).__name__}],
+            'scope': 'Cmap mappings only; not shaping, glyph appearance or release-quality proof.'}
+
+
 def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None,
         changed=False, draft=False, storyboard=False):
     """Cut a film from a shot list and return its report. On a terminal, stderr shows a live progress line."""
@@ -232,8 +239,18 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
                          'out_end': cursor + shot['frames'],
                          'plan': getattr(be, 'contexts', {}).get(i)})
         cursor += shot['frames']
+    visible_caption_indices = [i for i, c in enumerate(spec.get('captions', []))
+                               if c['start'] < cursor and c['end'] > c['start']]
     visible_captions = [dict(c, end=min(c['end'], cursor)) for c in spec.get('captions', [])
                         if c['start'] < cursor and c['end'] > c['start']]
+    coverage_started = time.perf_counter()
+    try:
+        from . import font_report
+        font_check = font_report.FontCoverage(spec.get('title'), visible_captions, font_path, caption_indices=visible_caption_indices)
+        font_coverage = None
+    except Exception as error:
+        font_check, font_coverage = None, _font_coverage_unknown(error)
+    coverage_prepare_s = time.perf_counter() - coverage_started
     caption_mode = spec.get('caption_layout', 'overlay')
     if caption_mode == 'gutter':
         captions = [dict(c, caption_pos='bottom') for c in visible_captions]
@@ -254,7 +271,7 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
                 else:   # over the title only: no shot to shrink, so draw it as a normal overlay caption
                     captions[k] = {key: v for key, v in c.items() if key != 'gutter'}
                     caption_report[k]['gutter'] = False
-    stages['caption_layout_s'] = time.perf_counter() - stage_start
+    stages['caption_layout_s'] = time.perf_counter() - stage_start - coverage_prepare_s
     progress.stage('joining and encoding')
     parts = []
     tf = spec['title']['frames'] if spec.get('title') else 0
@@ -378,6 +395,12 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         report['review_sheet'] = None
         report['review_sheet_error'] = f'{type(exc).__name__}: {exc}'
     stages['review_sheet_s'] = time.perf_counter() - stage_start
+    coverage_started = time.perf_counter()
+    try:
+        report['font_coverage'] = font_check.finish() if font_check is not None else font_coverage
+    except Exception as error:
+        report['font_coverage'] = _font_coverage_unknown(error)
+    stages['font_coverage_s'] = coverage_prepare_s + time.perf_counter() - coverage_started
     report['total_s'] = round(time.perf_counter() - t0, 3)
     report['minutes_per_film_minute'] = round(report['total_s'] / max(1e-9, total / fps), 2)
     report['machine']['load_avg_1m_end'] = _loadavg()

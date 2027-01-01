@@ -52,6 +52,7 @@ The walkthrough's five-minute estimate covers setup after dependencies are insta
 - [Shot lists, camera presets and cutout overrides](docs/shot-list.md)
 - [CSV planning, transitions and preserving source composition](docs/planning.md)
 - [Rigs and rough lip-sync](docs/rigs.md)
+- [Caption fonts and the font coverage report](docs/font-coverage-report.md)
 - [Checks, caption placement and visual safety](docs/checks-and-safety.md)
 - [Drafts](docs/draft.md) and [talking shots in a cut](docs/talking-cut.md)
 - [Custom render backends](docs/rendering.md)

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.3
+
+Serbian captions that render, a storyboard-first watch, and chosen fonts for watch and quick.
+
+- Captions and titles without a chosen font (`--font` or `STILLSTAGE_FONT`) now use the first common system font that has every letter of the text, when one is installed. On macOS the first choice, Arial Rounded Bold, has no Cyrillic and no č, ć, đ or ž, so Serbian captions showed empty boxes; they now fall back to Arial Bold. Text the first choice already covers keeps it: the 81-shot English test film's storyboard was byte-identical. A chosen font is used as chosen.
+- `stillstage watch --storyboard` publishes a model-free storyboard revision before each real preview.
+- `stillstage watch --font PATH` uses one explicit font for both storyboard and real previews. The font's path and full contents are watched, so replacing or editing it makes a new revision; an invalid font is refused before watch starts.
+- Each cut's `report.json` has an advisory `font_coverage` section: which font file was selected for each title line and caption, checked against its cmap, with a warning listing missing code points when a chosen font lacks letters. It never changes the chosen font or the output. See [font coverage report](docs/font-coverage-report.md).
+- `quick --font PATH` passes a chosen font through the plan's cuts and follow-ons; it is recorded with the other quick options, so a different font needs `--overwrite` (or refine with `cut --font --changed`).
+- `stillstage doctor` reports which caption font this machine would pick for Latin, Serbian Latin and Cyrillic samples, and warns when none has their letters. Advisory only: it does not change doctor's result.
+- `quick` says it is reusing the earlier preview's plan, or that options differ from it, whether that preview was a storyboard or a draft.
+
 ## 0.6.2
 
 A model-free storyboard preview, and quieter idle cutout threads.

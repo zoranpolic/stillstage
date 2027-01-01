@@ -12,9 +12,9 @@ def title_card(text, frames, out_png, out_mp4, fps=24, res=1080, font_path=None,
     lines = text.split('\n')
     for li, ln in enumerate(lines):
         size = RH // 9 if li == 0 else RH // 18
-        f = font(size, font_path)
+        f = font(size, font_path, ln)
         while d.textlength(ln, font=f) > RW * 0.86 and size > 12:
-            size -= 4; f = font(size, font_path)
+            size -= 4; f = font(size, font_path, ln)
         d.text((RW // 2, RH // 2 + (li - (len(lines) - 1) / 2) * RH * 0.16), ln, fill=fg, font=f, anchor='mm')
     im.save(out_png)
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-loop', '1', '-i', out_png, '-frames:v', str(frames), '-r', str(fps),
@@ -269,7 +269,7 @@ def caption_geometry(text, res=1080, font_path=None, position='top'):
     d = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
     size = max(1, RH // 15)
     while True:
-        f = font(size, font_path)
+        f = font(size, font_path, text)
         body = wrap(d, text, f, RW * 0.84)
         bb = d.multiline_textbbox((0, 0), body, font=f, spacing=10)
         tw, th = bb[2] - bb[0], bb[3] - bb[1]
