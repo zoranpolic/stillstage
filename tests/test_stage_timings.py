@@ -140,7 +140,8 @@ def test_cut_report_stage_and_shot_timings(tmp_path, monkeypatch, external_cache
     assert json.loads((tmp_path / 'out' / 'report.json').read_text()) == report
     stages = report['stage_timings']
     assert set(stages) == {'still_backend_wall_s', 'prep_wall_s', 'clips_wall_s',
-                           'smear_qa_and_safe_retry_s', 'caption_layout_s', 'join_s', 'finish_s', 'final_qa_s', 'title_s'}
+                           'smear_qa_and_safe_retry_s', 'caption_layout_s', 'join_s', 'finish_s', 'final_qa_s', 'title_s',
+                           'caption_sheet_s', 'matting_metadata_s', 'review_sheet_s'}
     assert all(value >= 0 for value in stages.values())
     assert stages['prep_wall_s'] == .125
     rows = report['shot_timings']

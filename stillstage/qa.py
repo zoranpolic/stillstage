@@ -87,21 +87,98 @@ def smear_score(src, frame, B=32, keep=0.35, floor=15.0, min_patch=6):
     return float(100 * bad.mean()), bad
 
 
+def _decoder_identity():
+    """The resolved ffmpeg binary and its version line: a different decoder may decode differently."""
+    import shutil
+    found = shutil.which('ffmpeg')
+    if not found:
+        raise RuntimeError('ffmpeg not found')
+    real = os.path.realpath(found)
+    st = os.stat(real)
+    stamp = (real, st.st_size, st.st_mtime_ns)
+    if stamp not in _DECODER_VERSIONS:
+        _DECODER_VERSIONS[stamp] = subprocess.run([real, '-version'], capture_output=True, text=True, timeout=5,
+                                                  check=True).stdout.splitlines()[0]
+    return [real, _DECODER_VERSIONS[stamp], st.st_size, st.st_mtime_ns]
+
+
+_DECODER_VERSIONS = {}
+
+
+def _smear_memo_path(shot, clip, threshold, samples):
+    """Where an unflagged smear result for this exact clip is kept, or None when it cannot be keyed."""
+    import hashlib
+    from .util import sha16, package_code_identity, pixel_library_versions
+    try:
+        clip = os.fspath(clip)
+        key = json.dumps({'smear': 2, 'clip': sha16(clip), 'src': sha16(os.fspath(shot['src'])),
+                          'frames': shot['frames'], 'threshold': threshold, 'samples': list(samples),
+                          'code': package_code_identity(), 'libraries': pixel_library_versions(),
+                          'decoder': _decoder_identity()}, sort_keys=True)
+    except Exception:   # noqa: BLE001 - unkeyed: scan as usual, keep nothing
+        return None
+    return clip + '.smear-' + hashlib.sha256(key.encode()).hexdigest()[:16] + '.json'
+
+
+def _read_smear_memo(path, name, threshold, samples):
+    """Only an unflagged result is reused, and only if it is exactly what the scan can produce."""
+    import math
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as fh:
+            row = json.load(fh)
+    except Exception:   # noqa: BLE001 - unreadable: rescan
+        return None
+    if not isinstance(row, dict) or set(row) != {'shot', 'smear_pct', 'at', 'flag'} or row['shot'] != name:
+        return None
+    pct = row['smear_pct']
+    if not (isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct) and 0 <= pct <= threshold):
+        return None
+    if row['flag'] is not False or not (row['at'] is None or row['at'] in samples):
+        return None
+    if row['at'] is None and pct != 0:   # the worst frame is recorded whenever any sample scored above zero
+        return None
+    return row
+
+
+def _write_smear_memo(path, row):
+    temporary = path + '.tmp-' + os.urandom(8).hex()
+    try:
+        with open(temporary, 'w') as fh:
+            json.dump({k: row[k] for k in ('shot', 'smear_pct', 'at', 'flag')}, fh, allow_nan=False)
+        os.replace(temporary, path)
+    except Exception:   # noqa: BLE001 - optional: a missing memo only costs a rescan
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+
+
 def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
     """Score every still shot; write marked JPGs for flagged ones. Returns the report dict."""
     import cv2
     os.makedirs(out_dir, exist_ok=True)
     def one(i, s, c):
         qa_started = time.perf_counter()
+        memo_path = _smear_memo_path(s, c, threshold, samples)
+        kept = _read_smear_memo(memo_path, s['name'], threshold, samples)
+        if kept is not None:
+            return dict(kept, qa_s=time.perf_counter() - qa_started, reused=True)
         src = cv2.imread(s['src'])
+        complete = src is not None   # only a scan that measured every requested sample may be kept
         worst = (0.0, None, None, None)
         grabbed = _frames(c, [int(s['frames'] * q) for q in samples])
         for q in samples:
             f = grabbed.get(int(s['frames'] * q))
             if f is None:
+                complete = False
                 continue
             pct, bad = smear_score(src, f)
-            if pct is not None and pct > worst[0]:
+            if not (isinstance(pct, (int, float)) and not isinstance(pct, bool) and np.isfinite(pct)):
+                complete = False
+                continue
+            if pct > worst[0]:
                 worst = (pct, q, f, bad)
         row = {'shot': s['name'], 'smear_pct': round(worst[0], 2), 'at': worst[1], 'flag': worst[0] > threshold}
         if row['flag']:
@@ -110,6 +187,9 @@ def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
                 cv2.rectangle(f, (int(x) * B, int(y) * B), (int(x) * B + B, int(y) * B + B), (0, 0, 255), 2)
             row['image'] = os.path.join(out_dir, f'{i:03d}-{s["name"]}.jpg')
             cv2.imwrite(row['image'], cv2.resize(f, (960, 540)))
+        if not row['flag'] and complete and memo_path and \
+                _smear_memo_path(s, c, threshold, samples) == memo_path:   # inputs unchanged during the scan
+            _write_smear_memo(memo_path, row)
         row['qa_s'] = time.perf_counter() - qa_started
         return row
 

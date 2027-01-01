@@ -74,21 +74,7 @@ def _write_gate_memo(path, memo):
         return f'{type(exc).__name__}: {exc}'
 
 
-def _package_code_identity():
-    """Digest of every module in this package. Cached results of safety checks key on all of it, so no
-    missed transitive dependency (the renderer behind the show-through check, say) can reuse a stale decision."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    return {name: sha16(os.path.join(here, name)) for name in sorted(os.listdir(here)) if name.endswith('.py')}
-
-
-def _pixel_library_versions():
-    versions = {}
-    for module in ('numpy', 'cv2', 'PIL'):
-        try:
-            versions[module] = getattr(importlib.import_module(module), '__version__', 'unknown')
-        except Exception:   # noqa: BLE001 - absent is part of the identity
-            versions[module] = None
-    return versions
+from .util import package_code_identity as _package_code_identity, pixel_library_versions as _pixel_library_versions
 
 
 def sha16_str(obj):

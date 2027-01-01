@@ -53,6 +53,8 @@ def test_cut_gutter_plumbing_and_frame_count(tmp_path, monkeypatch):
     monkeypatch.setattr(cut.qa, 'dark_edge_frames', lambda *a: {})
     monkeypatch.setattr(__import__('stillstage.review', fromlist=['review_sheet']), 'review_sheet', lambda *a: None)
     monkeypatch.setattr(__import__('stillstage.review', fromlist=['caption_sheet']), 'caption_sheet', lambda *a: None)
+    # This fixture never creates a real final movie; shared decoding has dedicated orchestration tests.
+    monkeypatch.setattr(__import__('stillstage.shared_review', fromlist=['eligible_captions']), 'eligible_captions', lambda *a: (False, 'synthetic_output_fixture'))
     spec={'caption_layout':'gutter', 'shots':[{'name':'x','src':str(src),'frames':24}],
           'captions':[{'text':'The entire picture stays visible','start':2,'end':22}]}
     path=tmp_path/'shots.json';path.write_text(json.dumps(spec))

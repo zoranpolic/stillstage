@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+## 0.6.0
+
+Faster edits. On one Mac, a warm caption-only edit of the 81-shot test film re-cuts in about 44 s at 1080p (about 72 s before these optimizations); a one-shot draft edit takes about 17 s in `stillstage watch`. Full-quality output is unchanged; drafts are smaller files.
+
+- `stillstage watch` re-cuts each revision in one working directory with the changed-shots path (the draft profile at 540p), then copies the movie, report and review images into the revision's own directory. On the 81-shot test film on one Mac, a save after a one-shot edit rebuilt in about 17 s instead of a full cut of about 100 s.
+- The final check and the caption sheet share one decode of the finished movie (edge bands and caption frames together); the independent frame-count check still runs on its own. A failed shared decode is recovered only after proof that its processes stopped and the movie is unchanged, with a strict re-check; anything else fails the cut. On the test film at 1080p, a caption-only edit re-cut went from about 52 s to 44 s with an identical movie, caption sheet and edge counts.
+- `--changed` re-cuts reuse the review sheet when its selected shots, their inputs and the code that draws it are unchanged; final QA, the caption sheet and the whole-film checks still always run. On the test film at 1080p, a caption-only edit re-cut went from about 62 s to 52 s.
+- The smear check keeps each unflagged result beside its clip, keyed by the clip and still contents, the sampling, the threshold, all package code, the pixel libraries and the ffmpeg build; unchanged clips are not decoded again. Only complete scans are kept (every sample decoded and measured, inputs unchanged during the scan); flagged results are always recomputed. On the 81-shot test film at 1080p on one Mac, a one-shot edit re-cut went from about 72 s to 62 s end to end with identical output.
+- The report's `total_s` now includes the caption sheet, matting metadata and review sheet, with their own stage times (`caption_sheet_s`, `matting_metadata_s`, `review_sheet_s`) and a `timing_scope` note. On the test film it matches an external timer within 0.3 s.
+- Drafts finish at a lighter quality setting (x264 crf 20 instead of 14, still ultrafast): on the 81-shot test film the draft shrank from about 500 MB to about 300 MB and encoded slightly faster; at 540p side-by-side crops looked the same.
+
 ## 0.5.0
 
 Faster edit loops and an environment check. Output is unchanged.

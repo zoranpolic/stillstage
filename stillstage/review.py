@@ -13,16 +13,10 @@ def _label(img, text):
     return np.vstack([bar, img])
 
 
-def review_sheet(report, shots, paths, plans, out_path, cols=3):
-    """Write out_path (JPEG) and return it, or None when no shot needs a look.
-
-    Included, in this order: review_first shots (worst frame, seen fill tinted magenta), shots still flagged
-    by the smear check, and shots that fell back to camera-only (middle frame, with the reason)."""
-    import cv2
-    from . import qa
+def _selection(report, shots):
     by_name = {s['name']: (i, s) for i, s in enumerate(shots)}
     risks = {r.get('shot'): r for r in report.get('shot_risk', [])}
-    items, seen = [], set()
+    items = []
     for row in report.get('review_first', []):
         items.append((row['shot'], 'review'))
     for name in report.get('smear_flagged', []) or []:
@@ -31,14 +25,34 @@ def review_sheet(report, shots, paths, plans, out_path, cols=3):
         # A shot the shot list forced to the original still was a human choice; nothing new to review.
         if r.get('actual_mode') == 'camera_only_original' and set(r.get('reasons') or []) - {'safe_forced'}:
             items.append((name, 'camera_only'))
+    return by_name, risks, items
+
+
+def _build_review_sheet(report, shots, paths, plans, out_path, cols=3):
+    """Write out_path (JPEG) and return it, or None when no shot needs a look.
+
+    Included, in this order: review_first shots (worst frame, seen fill tinted magenta), shots still flagged
+    by the smear check, and shots that fell back to camera-only (middle frame, with the reason)."""
+    import cv2
+    from . import qa
+    by_name, risks, items = _selection(report, shots)
+    seen = set()
+    status = {'complete': True, 'issues': []}
+    def incomplete(reason):
+        status['complete'] = False
+        status['issues'].append(reason)
     tiles = []
     for name, why in items:
-        if name in seen or name not in by_name:
+        if name not in by_name:
+            incomplete('unknown shot')
+            continue
+        if name in seen:
             continue
         seen.add(name)
         i, shot = by_name[name]
         clip = paths[i] if i < len(paths) else None
         if not clip or not os.path.isfile(clip):
+            incomplete('missing clip')
             continue
         r = risks.get(name, {})
         frame, mask = shot['frames'] // 2, None
@@ -46,9 +60,16 @@ def review_sheet(report, shots, paths, plans, out_path, cols=3):
             st = qa.show_through(plans[i], plans[i].get('source') or shot['src'], want_mask=True)
             frame = st['frame'] or 0
             mask = st.get('mask')
+        if why == 'review' and (not plans.get(i) or (plans[i].get('actors') and plans[i].get('motion') and mask is None)):
+            incomplete('missing review mask or plan')
         img = qa._frames(clip, [frame]).get(frame)
         if img is None:
+            incomplete('missing decoded frame')
             continue
+        if not np.any(img):
+            incomplete('black decoded frame')
+        if mask is not None and mask.shape != img.shape[:2]:
+            incomplete('mask dimensions differ')
         if mask is not None and mask.shape == img.shape[:2]:
             img = img.copy()
             img[mask] = (img[mask] * 0.45 + np.array([255, 0, 255]) * 0.55).astype(np.uint8)
@@ -65,13 +86,18 @@ def review_sheet(report, shots, paths, plans, out_path, cols=3):
             text += f"  move {choice['preset']}{' (auto)' if choice.get('mode') == 'auto' else ''}"
         tiles.append(_label(cv2.resize(img, (TILE_W, TILE_H), interpolation=cv2.INTER_AREA), f'f{frame}  {text}'))
     if not tiles:
-        return None
+        return None, status
     rows = [tiles[k:k + cols] for k in range(0, len(tiles), cols)]
     blank = np.zeros_like(tiles[0])
     sheet = np.vstack([np.hstack(r + [blank] * (cols - len(r))) for r in rows])
     if not cv2.imwrite(out_path, sheet, [cv2.IMWRITE_JPEG_QUALITY, 88]):
         raise OSError(f'could not write review sheet: {out_path}')
-    return out_path
+    return out_path, status
+
+
+def review_sheet(report, shots, paths, plans, out_path, cols=3):
+    """Write the review JPEG, or return None when no shot needs a look."""
+    return _build_review_sheet(report, shots, paths, plans, out_path, cols)[0]
 
 
 def caption_sheet(final, captions, out_path, res=None, cols=6, tile_w=320):

@@ -62,6 +62,35 @@ def fingerprint(spec_path, output):
     return digest.hexdigest()
 
 
+def incremental_builder(work):
+    """Build every revision in one working output with the changed-shots path, then copy the result into the
+    revision's own directory. Unchanged shots are reused, so a small edit re-cuts quickly; each revision
+    directory holds its own movie, report and the review images this build produced, and the revision's
+    report links only to those copies. 540p on the local backend uses the draft profile."""
+    import shutil
+    from .cut import cut
+
+    def build(spec, revision, backend='local', res=540):
+        local = backend == 'local'
+        report = cut(spec, str(work), backend=backend, res=res, changed=local, draft=local and res == 540)
+        revision = Path(revision)
+        published = dict(report, work=str(work))
+        shutil.copy2(Path(work) / 'first-cut.mp4', revision / 'first-cut.mp4')
+        published['out'] = str(revision / 'first-cut.mp4')
+        for key in ('caption_sheet', 'review_sheet'):
+            # Only an image this build reported is published; a stale one left in the work dir never is.
+            produced = report.get(key)
+            if produced and Path(produced).is_file():
+                copy = revision / Path(produced).name
+                shutil.copy2(produced, copy)
+                published[key] = str(copy)
+            else:
+                published[key] = None
+        (revision / 'report.json').write_text(json.dumps(published, indent=1))
+        return published
+    return build
+
+
 def watch(spec_path, output=None, *, res=540, backend='local', poll=1., debounce=1.,
           builder=None, clock=time.monotonic, sleep=time.sleep, report=print, max_polls=None):
     """Build immutable separate revisions after stable input; Ctrl-C stops cleanly.
@@ -73,11 +102,10 @@ def watch(spec_path, output=None, *, res=540, backend='local', poll=1., debounce
         raise ValueError('poll must be in (0,60); debounce in [0,60)')
     if isinstance(res, bool) or not isinstance(res, int) or res < 2 or res % 2:
         raise ValueError('res must be a positive even integer')
-    if builder is None:
-        from .cut import cut
-        builder = cut
     spec_path = Path(spec_path).resolve()
     output = Path(output).resolve() if output else spec_path.parent / (spec_path.stem + '-preview')
+    if builder is None:
+        builder = incremental_builder(output / 'work')
     pending = attempted = None
     changed = 0
     error = None

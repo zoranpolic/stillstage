@@ -239,7 +239,7 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     join_options = {'transitions': transitions} if any(transitions) else {}
     if draft:
         join_options['encode_preset'] = 'ultrafast'
-    finish_options = dict(({'encode_preset': 'ultrafast'} if draft else {}),
+    finish_options = dict(({'encode_preset': 'ultrafast', 'crf': assemble.DRAFT_FINISH_CRF} if draft else {}),
                           **({'caption_layout': 'gutter'} if caption_mode == 'gutter' else {}),
                           **({'gutter_windows': gutter_windows} if gutter_windows else {}))
     # No intermediate raw.mp4: joined frames go straight into the finishing encoder (one encode).
@@ -257,6 +257,12 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     stage_start = time.perf_counter()
     elapsed = time.perf_counter() - t0
     expected = spec.get('expected_frames') if (spec.get('expected_frames') and not limit) else total
+    from . import shared_review
+    checked = shared_review.check_final(final, captions, total, expected, res=res)
+    clock_result, edge_result = checked['clock'], checked['edges']
+    final_decode, shared_samples = checked['diagnostics'], checked['samples']
+    if checked['shared_decode_s'] is not None:
+        stages['shared_final_decode_s'] = checked['shared_decode_s']
     report = {
         'workers': getattr(be, 'workers', None), 'infer_concurrency': backends.INFER_CONCURRENCY if type(be) is backends.LocalBackend else None,
         'single_encode': True, 'draft_accel': (os.environ.get('STILLSTAGE_DRAFT_ACCEL', '').strip().lower() or None) if draft else None,
@@ -266,7 +272,7 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),
         'machine': {'cpus': os.cpu_count(), 'load_avg_1m_start': load_start, 'load_avg_1m_end': _loadavg()},
         'minutes_per_film_minute': round(elapsed / max(1e-9, total / fps), 2),
-        **qa.clock(final, expected), **qa.dark_edge_frames(final, res),
+        **clock_result, **edge_result, 'final_decode': final_decode,
     }
     stages['final_qa_s'] = time.perf_counter() - stage_start
     report['stage_timings'] = stages
@@ -276,8 +282,6 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
                              'rendered': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') is False or shot_timings.get(i, {}).get('clip_cache_hit') is False]}
     report['shot_timings'] = [{'index': i, 'shot': shot['name'], **backend_timings.get(i, {}),
                               **shot_timings.get(i, {})} for i, shot in enumerate(shots)]
-    report['total_s'] = round(time.perf_counter() - t0, 3)
-    report['minutes_per_film_minute'] = round(report['total_s'] / max(1e-9, total / fps), 2)
     if smear:
         for row in report['shot_timings']:
             row['smear_qa_s'] = sum(r.get('qa_s', 0.0) for r in initial_scan['shots'] if r['shot'] == row['shot'])
@@ -297,12 +301,21 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
                               for v, r in sorted(zip(revealed, report['shot_risk']), key=lambda t: -t[0])
                               if v > 1.0 and r.get('actual_mode') == 'cutout_motion']
     report['safe_backend_supported'] = hasattr(be, 'rerender_safe')
+    stage_start = time.perf_counter()
     try:
-        from .review import caption_sheet
-        report['caption_sheet'] = caption_sheet(final, captions, os.path.join(out, 'captions.jpg'))
+        if shared_samples is not None:
+            report['caption_sheet'] = shared_review._write_caption_sheet(
+                shared_samples['caption_cues'], shared_samples['caption_mids'],
+                shared_samples['caption_tiles'], os.path.join(out, 'captions.jpg'))
+        else:
+            from .review import caption_sheet
+            report['caption_sheet'] = caption_sheet(final, captions, os.path.join(out, 'captions.jpg'))
     except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
         report['caption_sheet'] = None
         report['caption_sheet_error'] = f'{type(exc).__name__}: {exc}'
+    shared_samples = None  # release small sample tiles after advisory sheet assembly
+    stages['caption_sheet_s'] = time.perf_counter() - stage_start
+    stage_start = time.perf_counter()
     mattings = set()
     for d in getattr(be, 'layer_dirs', None) or []:
         try:
@@ -314,13 +327,29 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
             mattings.add(json.dumps(m, sort_keys=True))
     report['matting_cache'] = alpha_cache.summary(os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or os.path.join(out, 'matting'))
     report['matting'] = [json.loads(m) for m in sorted(mattings)]
+    stages['matting_metadata_s'] = time.perf_counter() - stage_start
+    stage_start = time.perf_counter()
     try:
-        from .review import review_sheet
-        report['review_sheet'] = review_sheet(report, shots, paths, getattr(be, 'contexts', {}) or {},
-                                              os.path.join(out, 'review-first.jpg'))
+        if changed:
+            from .review_cache import cached_review_sheet
+            report['review_sheet'], report['review_sheet_cache'] = cached_review_sheet(
+                report, shots, paths, getattr(be, 'contexts', {}) or {}, os.path.join(out, 'review-first.jpg'))
+        else:
+            from .review import review_sheet
+            report['review_sheet'] = review_sheet(report, shots, paths, getattr(be, 'contexts', {}) or {},
+                                                  os.path.join(out, 'review-first.jpg'))
     except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
         report['review_sheet'] = None
         report['review_sheet_error'] = f'{type(exc).__name__}: {exc}'
+    stages['review_sheet_s'] = time.perf_counter() - stage_start
+    report['total_s'] = round(time.perf_counter() - t0, 3)
+    report['minutes_per_film_minute'] = round(report['total_s'] / max(1e-9, total / fps), 2)
+    report['machine']['load_avg_1m_end'] = _loadavg()
+    report['timing_scope'] = {
+        'total_s': 'cut processing through caption/review sheets and matting metadata; excludes final report JSON serialization/write',
+        'external': 'CLI/import/setup and interpreter shutdown are outside this timer',
+        'stages': 'shared_final_decode_s is nested within final_qa_s and includes caption sampling or qualified recovery/fresh clock; late caption_sheet_s is JPEG assembly/write only in shared mode',
+    }
     with open(os.path.join(out, 'report.json'), 'w') as f:
         json.dump(report, f, indent=1)
     return report

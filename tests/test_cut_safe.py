@@ -48,6 +48,8 @@ def harness(tmp_path, monkeypatch):
     from stillstage import review
     monkeypatch.setattr(review, 'review_sheet', lambda *a: None)
     monkeypatch.setattr(review, 'caption_sheet', lambda *a: None)
+    # This fixture never creates a real final movie; shared decoding has dedicated orchestration tests.
+    monkeypatch.setattr(__import__('stillstage.shared_review', fromlist=['eligible_captions']), 'eligible_captions', lambda *a: (False, 'synthetic_output_fixture'))
     source = tmp_path / 'source.png'
     source.write_bytes(b'fixture source: never decoded')
     finished, scans, clocks, joined = [], [], [], []

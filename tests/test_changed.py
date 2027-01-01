@@ -45,7 +45,10 @@ def test_real_cut_changed_reports_and_caption_only_rejoin(tmp_path,monkeypatch):
     from stillstage import cut, review
     source,calls=setup_backend(tmp_path,monkeypatch,low_stats())
     monkeypatch.setattr(review,'review_sheet',lambda *a:None)
+    monkeypatch.setattr(review,'_build_review_sheet',lambda *a:(None, {'complete': True, 'issues': []}))
     monkeypatch.setattr(review,'caption_sheet',lambda *a:None)
+    # This fixture never creates a real final movie; shared decoding has dedicated orchestration tests.
+    monkeypatch.setattr(__import__('stillstage.shared_review', fromlist=['eligible_captions']), 'eligible_captions', lambda *a: (False, 'synthetic_output_fixture'))
     joins=[];finishes=[];layouts=[]
     def join(parts,out,fps,res,**kwargs):
         joins.append((list(parts),fps,res,kwargs));return out

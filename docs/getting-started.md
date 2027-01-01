@@ -127,8 +127,11 @@ smear flags. A passing report covers those checks, not artistic or anatomical qu
 `stillstage watch shots.json` polls input content once a second and builds a 540p
 preview after one second without a change. `--out previews/`, `--res 360`,
 `--poll 2`, `--debounce 2` and an explicit `--backend package.module:factory`
-are optional; the default backend is local. Builds run serially, in fresh uniquely named
-output directories (no previous preview is overwritten). Spec, referenced source,
+are optional; the default backend is local. Builds run serially. Each build re-cuts in one working
+directory (`work/` inside the preview output) with the changed-shots path, so after the first build only
+the shots you changed are rendered again; at 540p on the local backend it uses the draft profile. The movie,
+report and review images are then copied into a fresh, uniquely named revision directory (no previous
+preview is overwritten). Spec, referenced source,
 mask and JSON dependency content changes trigger builds, including same-size edits.
 Inputs must be outside the preview output directory. Output files are not watched.
 

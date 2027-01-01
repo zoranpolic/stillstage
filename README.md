@@ -14,7 +14,7 @@ stillstage quick art/ out/ --music song.wav --draft    # 540p preview, faster
 
 The song sets the length, cuts move to a nearby rise in loudness, each shot's camera move is chosen from its picture, and
 `out/review-first.jpg` shows the frames worth checking. Edit `out/shots.json` (captions, moves, timing) and
-run `stillstage cut out/shots.json out/` to refine; unchanged shots are reused. Under the hood it:
+run `stillstage cut out/shots.json out/ --changed` to refine; only the shots you changed are rendered again. Under the hood it:
 
 1. **cuts out the figures** in each still and fills the background behind them (rembg + OpenCV);
 2. **stages each still** with a fast 2D compositor (or Blender, optionally): figures sway and breathe, nearer figures get depth parallax, and the camera
@@ -30,7 +30,11 @@ It was built to speed up an animated music-video workflow. On one 8-core laptop 
 6-minute-15-second, 81-shot first cut at 1080p took 7 minutes 8 seconds, and a 540p draft 2 minutes
 36 seconds (each measured once, with other work on the machine), against days by hand. The three
 included example stills with a 24-second song take about 7 seconds as a draft and 10 seconds at full
-quality on a 10-core Apple M1 Max. It is a first-cut tool: the motion is gentle idle acting and
+quality on a 10-core Apple M1 Max. Editing is faster than cutting: with `--changed`, only the shots you
+changed are rendered again, so on the same M1 Max a one-shot draft edit of the 81-shot film re-cut in
+about 17 seconds and a caption-only edit in about 44 seconds at 1080p (`stillstage watch` re-cuts this
+way on every save).
+It is a first-cut tool: the motion is gentle idle acting and
 camera work, not character animation. These numbers describe one observed setup, not a timing
 guarantee or a measured comparison of manual labor.
 

@@ -225,3 +225,20 @@ def test_join_fails_when_a_decoder_is_left_running(tmp_path, monkeypatch):
     monkeypatch.setattr(assemble._FrameReader, 'stop', lambda self: real_stop(self) + ['decoder reader thread still running'])
     with pytest.raises(RuntimeError, match='join cleanup failed: .*thread still running'):
         assemble.join_exact(parts, str(tmp_path / 'y.mp4'), 24, 180, encode_preset='ultrafast')
+
+
+def test_draft_crf_applies_only_when_passed(tmp_path):
+    from stillstage import assemble
+    def crf(**kw):
+        cmd = assemble.finish_command(['-i', 'x.mp4'], str(tmp_path/'o.mp4'), 24, [], str(tmp_path), **kw)
+        return cmd[cmd.index('-crf') + 1], cmd[cmd.index('-preset') + 1]
+    assert crf() == ('14', 'veryfast')
+    assert crf(encode_preset='ultrafast') == ('14', 'ultrafast')     # an explicit preset keeps normal quality
+    assert crf(encode_preset='ultrafast', crf=assemble.DRAFT_FINISH_CRF) == ('20', 'ultrafast')
+
+
+def test_explicit_zero_crf_is_kept_with_and_without_preset(tmp_path):
+    from stillstage import assemble
+    for kw in ({}, {'encode_preset': 'ultrafast'}):
+        cmd = assemble.finish_command(['-i', 'x.mp4'], str(tmp_path/'o.mp4'), 24, [], str(tmp_path), crf=0, **kw)
+        assert cmd[cmd.index('-crf') + 1] == '0'

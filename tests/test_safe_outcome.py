@@ -68,6 +68,7 @@ def test_cut_only_persists_successful_post_retry_qa(tmp_path,monkeypatch,safe_pa
     from pathlib import Path
     from stillstage import cut, review
     monkeypatch.setattr(review,'review_sheet',lambda *a:None)
+    monkeypatch.setattr(review,'_build_review_sheet',lambda *a:(None, {'complete': True, 'issues': []}))
     monkeypatch.setattr(review,'caption_sheet',lambda *a:None)
     source,calls=setup_backend(tmp_path,monkeypatch,low_stats())
     spec=tmp_path/'shots.json';spec.write_text(json.dumps({'fps':24,'shots':[{'name':'neutral','src':str(source),'frames':24}]}))

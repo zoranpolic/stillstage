@@ -75,6 +75,9 @@ def _transition_frame(previous, incoming, kind, index, duration, width, height):
 # 33.5 s illustrated cut matched the old two-pass medium/crf18 chain within 0.3 dB PSNR in under half the time.
 JOIN_X264 = ['-preset', 'ultrafast', '-crf', '12']
 FINISH_X264 = ['-preset', 'veryfast', '-crf', '14']
+# Drafts finish with ultrafast. At crf 14 that made a 6-minute 540p draft about 490 MB; crf 20 encoded slightly
+# faster at about 300 MB, and at 540p looked the same in side-by-side crops (44 dB PSNR against crf 14).
+DRAFT_FINISH_CRF = '20'
 
 
 JOIN_LOOKAHEAD = 3
@@ -328,17 +331,19 @@ def caption_png(text, path, res=1080, font_path=None, position='top'):
 
 
 def finish(raw, out, total, captions, workdir, fps=24, res=1080, audio=None, font_path=None, encode_preset=None, caption_layout='overlay',
-           gutter_windows=()):
+           gutter_windows=(), crf=None):
     """Overlay caption panels in their frame windows and add audio padded or trimmed to the film length."""
     cmd = finish_command(['-i', raw], out, total, captions, workdir, fps, res, audio, font_path, encode_preset,
-                         caption_layout, gutter_windows)
+                         caption_layout, gutter_windows, crf=crf)
     subprocess.run(cmd, check=True)
     return out
 
 
 def finish_command(video_input, out, total, captions, workdir, fps=24, res=1080, audio=None, font_path=None,
-                   encode_preset=None, caption_layout='overlay', gutter_windows=()):
-    """The ffmpeg command for finish(); video_input is its first input's arguments (a file, or raw frames on stdin)."""
+                   encode_preset=None, caption_layout='overlay', gutter_windows=(), crf=None):
+    """The ffmpeg command for finish(); video_input is its first input's arguments (a file, or raw frames on stdin).
+
+    crf overrides the quality only when given (drafts pass DRAFT_FINISH_CRF); a preset alone keeps crf 14."""
     if caption_layout not in ('overlay', 'gutter'):
         raise ValueError('caption_layout must be overlay or gutter')
     caps = [c for c in captions if c['start'] < total]
@@ -367,5 +372,6 @@ def finish_command(video_input, out, total, captions, workdir, fps=24, res=1080,
     cmd += ['-filter_complex', ';'.join(filt), '-map', f'[{last}]'] if filt else ['-map', '0:v']
     if audio:
         cmd += ['-map', f'{len(caps) + 1}:a', '-af', 'apad', '-t', f'{total / fps:.6f}', '-c:a', 'aac', '-b:a', '256k']
-    cmd += ['-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '14'] if encode_preset else FINISH_X264), '-pix_fmt', 'yuv420p', out]
+    cmd += ['-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '14' if crf is None else str(crf)] if encode_preset else
+                                    (FINISH_X264 if crf is None else ['-preset', FINISH_X264[1], '-crf', str(crf)])), '-pix_fmt', 'yuv420p', out]
     return cmd

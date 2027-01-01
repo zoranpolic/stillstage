@@ -1,5 +1,5 @@
 """Small helpers: locating Blender, ffmpeg and a font."""
-import os, shutil, subprocess, hashlib
+import os, shutil, subprocess, hashlib, importlib
 
 
 class ToolMissing(RuntimeError):
@@ -56,3 +56,20 @@ def count_frames(path):
     out = subprocess.run(['ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v:0', '-show_entries',
                           'stream=nb_read_packets', '-of', 'csv=p=0', path], capture_output=True, text=True).stdout.strip()
     return int(out or 0)
+
+
+def package_code_identity():
+    """Digest of every module in this package. Cached results of safety checks key on all of it, so no
+    missed transitive dependency (the renderer behind the show-through check, say) can reuse a stale decision."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return {name: sha16(os.path.join(here, name)) for name in sorted(os.listdir(here)) if name.endswith('.py')}
+
+
+def pixel_library_versions():
+    versions = {}
+    for module in ('numpy', 'cv2', 'PIL'):
+        try:
+            versions[module] = getattr(importlib.import_module(module), '__version__', 'unknown')
+        except Exception:   # noqa: BLE001 - absent is part of the identity
+            versions[module] = None
+    return versions

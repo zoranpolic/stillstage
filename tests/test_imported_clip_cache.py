@@ -122,6 +122,8 @@ def test_public_cut_reuses_only_imported_clips_and_still_rejoins(fixture, tmp_pa
     monkeypatch.setattr(cut.qa, 'clock', lambda *a: {'clock_ok': True})
     monkeypatch.setattr(cut.qa, 'dark_edge_frames', lambda *a: {'dark_edge_ok': True})
     monkeypatch.setattr(review, 'caption_sheet', lambda *a: None)
+    # This fixture never creates a real final movie; shared decoding has dedicated orchestration tests.
+    monkeypatch.setattr(__import__('stillstage.shared_review', fromlist=['eligible_captions']), 'eligible_captions', lambda *a: (False, 'synthetic_output_fixture'))
     monkeypatch.setattr(review, 'review_sheet', lambda *a: None)
     spec = {'shots': [shot, {'kind': 'talking', 'name': 'talking', 'frames': 24},
                       {'kind': 'rig', 'name': 'rig', 'frames': 24}]}
