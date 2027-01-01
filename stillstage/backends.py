@@ -8,7 +8,7 @@ import types
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from . import motion, prep, risk, presets, qa
+from . import motion, prep, progress, risk, presets, qa
 from .risk import risk_decision, stage_original_scene
 from .util import sha16
 
@@ -25,6 +25,18 @@ DEFAULT_WORKERS = min(6, os.cpu_count() or 1)   # prep threads share one model s
 # Default 2: a full 81-shot test film at 6 workers kept the same output with about 2 GB lower peak memory. 0 = no limit.
 _infer_env = os.environ.get('STILLSTAGE_INFER_CONCURRENCY', '').strip()
 INFER_CONCURRENCY = (int(_infer_env) if _infer_env else 2) or None
+
+
+def _providers(sessions):
+    """Highest-priority onnxruntime provider registered for each cutout session (nodes a provider cannot take
+    still run on CPU), for the report. Not proof of where every node executed."""
+    out = []
+    for sess in (sessions if isinstance(sessions, list) else [sessions]):
+        try:
+            out.append(sess.inner_session.get_providers()[0])
+        except Exception:
+            out.append(None)
+    return out
 
 
 def _limit_inference(sessions, limit):
@@ -63,6 +75,11 @@ class LocalBackend:
         dirs = [None] * len(shots)
         groups = {}
         provenance = prep.layer_provenance(self.model)   # once per run; library/weight changes re-prepare
+        accel = (os.environ.get('STILLSTAGE_DRAFT_ACCEL', '').strip().lower() or None) if getattr(self, 'draft', False) else None
+        if accel:
+            # Accelerated layers are never reused, and never share a key with CPU layers: which provider really
+            # ran is only known after the sessions load, and a CPU fallback can precede a later CoreML success.
+            provenance = dict(provenance, accel_request=accel, accel_run=os.urandom(8).hex())
         for i, shot in enumerate(shots):
             if shot.get('kind', 'still') != 'still':
                 continue
@@ -84,6 +101,7 @@ class LocalBackend:
         stopped = threading.Event()
         prepared_at = []
         self.layer_dirs = dirs
+        progress.total('prepared', len(groups))
         def prepare_group_inner(item):
             directory, indexes = item
             t0 = time.perf_counter()
@@ -91,7 +109,9 @@ class LocalBackend:
             if not cached:
                 with sessions_lock:
                     if not hasattr(sessions, 'value'):
-                        sessions.value = _limit_inference(prep._session(self.model), INFER_CONCURRENCY)
+                        sessions.value = _limit_inference(prep._session(self.model, accel=accel) if accel else
+                                                          prep._session(self.model), INFER_CONCURRENCY)
+                        self.inference_provider_priority = _providers(sessions.value)
                 shot = shots[indexes[0]]
                 fill = prep.DRAFT_FILL_SCALE if getattr(self, 'draft', False) else prep.FILL_SCALE
                 prep.prepare(shot['src'], directory, sessions.value, shot.get('overrides'), overwrite=True,
@@ -105,6 +125,7 @@ class LocalBackend:
                         'prep_s': elapsed if index == indexes[0] else 0.0,
                         'prep_cache_hit': cached, 'prep_shared_with': indexes[0] if index != indexes[0] else None})
                 prepared_at.append(time.perf_counter())
+            progress.tick('prepared')
             if ready is not None:
                 for index in indexes:
                     if stopped.is_set():
@@ -295,6 +316,7 @@ class LocalBackend:
             with self._timing_lock:
                 results[i] = result
                 completed.add(i)
+            progress.tick('rendered')
         # Group workers render their dependants immediately. Sharing the same
         # pool bounds total prep/render tasks to workers, including model use.
         self._prepared_callback = one

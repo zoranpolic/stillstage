@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+Faster drafts and a visible progress line. Default behaviour stays on the CPU.
+
+- Drafts fill the background behind figures at quarter resolution (was half). On a 23-still sample of illustrated stills the fill was about 6x faster, with a mean difference of about 3.5/255 inside the filled area; on the full 81-shot test film every pre-render show-through value and motion decision was unchanged. These are observations on that material, not general bounds.
+- Joining reads the next shots ahead while encoding (bounded by a byte budget), so shot decoders overlap the encode. Output is unchanged.
+- Experimental, opt-in CoreML cutout inference for long drafts on macOS (`STILLSTAGE_DRAFT_ACCEL=coreml`). It has been measured on one Mac only, it can be slower on short drafts because of model compilation, and accelerated layers are never reused. The CPU remains the default.
+- A CI job checks that the test suite passes without FFmpeg.
+- A live progress line on the terminal (stills prepared and rendered, current stage); silent when the output is not a terminal.
+
 ## 0.3.0
 
 Faster first cuts, and easier review.

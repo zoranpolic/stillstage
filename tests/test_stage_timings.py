@@ -306,3 +306,87 @@ def test_existing_weight_path_uses_rembg_resolver_without_downloading(monkeypatc
     (tmp_path / 'flat').mkdir(); (tmp_path / 'flat' / 'isnet-general-use.onnx').write_bytes(b'y')
     assert prep._existing_weight_path('isnet-general-use') == str(tmp_path / 'flat' / 'isnet-general-use.onnx')
     assert prep._existing_weight_path('custom') is None
+
+
+def test_coreml_accel_swaps_graph_and_keeps_cpu_on_failure(monkeypatch):
+    import sys, types
+    from types import SimpleNamespace
+    from stillstage import prep
+    made = []
+
+    def inference_session(path, providers):
+        if 'bad' in path:
+            raise RuntimeError('no CoreML for this graph')
+        made.append((path, providers))
+        return SimpleNamespace(_model_path=path, providers=providers)
+    fake = types.ModuleType('onnxruntime')
+    fake.get_available_providers = lambda: ['CoreMLExecutionProvider', 'CPUExecutionProvider']
+    fake.InferenceSession = inference_session
+    monkeypatch.setitem(sys.modules, 'onnxruntime', fake)
+    good_inner, bad_inner = SimpleNamespace(_model_path='good.onnx'), SimpleNamespace(_model_path='bad.onnx')
+    good, bad = SimpleNamespace(inner_session=good_inner), SimpleNamespace(inner_session=bad_inner)
+    prep._accelerate_coreml([good, bad])
+    assert good.inner_session is not good_inner and good.inner_session.providers[0] == 'CoreMLExecutionProvider'
+    assert bad.inner_session is bad_inner and made == [('good.onnx', ['CoreMLExecutionProvider', 'CPUExecutionProvider'])]
+    fake.get_available_providers = lambda: ['CPUExecutionProvider']
+    plain = SimpleNamespace(inner_session=SimpleNamespace(_model_path='good.onnx'))
+    before = plain.inner_session
+    prep._accelerate_coreml([plain])
+    assert plain.inner_session is before
+
+
+def test_coreml_accel_discards_loads_that_miss_the_timeout(monkeypatch):
+    import sys, types, time as _t
+    from types import SimpleNamespace
+    from stillstage import prep
+
+    def inference_session(path, providers):
+        if 'slow' in path:
+            _t.sleep(0.5)
+        return SimpleNamespace(_model_path=path, providers=providers)
+    fake = types.ModuleType('onnxruntime')
+    fake.get_available_providers = lambda: ['CoreMLExecutionProvider', 'CPUExecutionProvider']
+    fake.InferenceSession = inference_session
+    monkeypatch.setitem(sys.modules, 'onnxruntime', fake)
+    fast_inner, slow_inner = SimpleNamespace(_model_path='fast.onnx'), SimpleNamespace(_model_path='slow.onnx')
+    fast, slow = SimpleNamespace(inner_session=fast_inner), SimpleNamespace(inner_session=slow_inner)
+    assert prep._accelerate_coreml([fast, slow], timeout=0.1) == 1
+    assert fast.inner_session is not fast_inner and slow.inner_session is slow_inner
+    _t.sleep(0.6)                                   # the late load finishes, and is still not swapped in
+    assert slow.inner_session is slow_inner
+
+
+def test_accelerated_layers_never_cross_the_provider_boundary(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from stillstage import prep
+    calls = []
+    monkeypatch.setattr(prep, '_session', lambda model, accel=None: [SimpleNamespace(model_name='mock', accel=accel)])
+
+    def prepare(source, out, session, *a, **kw):
+        Path(out).mkdir(parents=True, exist_ok=True)
+        calls.append(session[0].accel)
+        (Path(out) / 'scene.json').write_text('{}')
+    monkeypatch.setattr(prep, 'prepare', prepare)
+    src = tmp_path / 'source.png'
+    src.write_bytes(b'not decoded')
+    shot = {'src': str(src), 'frames': 24, 'name': 'neutral'}
+
+    def run(accel):
+        if accel:
+            monkeypatch.setenv('STILLSTAGE_DRAFT_ACCEL', accel)
+        else:
+            monkeypatch.delenv('STILLSTAGE_DRAFT_ACCEL', raising=False)
+        be = LocalBackend(workers=1, cutout_model='mock')
+        be.draft = True
+        d = be.prepare_all([shot], str(tmp_path / 'out'))[0]
+        return d, be.timing_report()[0]['prep_cache_hit']
+
+    cpu = run(None)
+    assert run(None) == (cpu[0], True)                          # CPU drafts keep their reuse
+    coreml = run('coreml')                                      # CPU -> CoreML: no reuse of CPU layers
+    assert coreml[0] != cpu[0] and coreml[1] is False
+    again = run('coreml')                                       # fallback-or-success runs never reuse each other
+    assert again[0] not in (cpu[0], coreml[0]) and again[1] is False
+    back = run(None)                                            # CoreML -> CPU: back on the CPU layers
+    assert back == (cpu[0], True)
+    assert calls == [None, 'coreml', 'coreml']

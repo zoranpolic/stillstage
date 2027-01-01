@@ -45,6 +45,9 @@ class UnknownBackend:
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    from stillstage import review
+    monkeypatch.setattr(review, 'review_sheet', lambda *a: None)
+    monkeypatch.setattr(review, 'caption_sheet', lambda *a: None)
     source = tmp_path / 'source.png'
     source.write_bytes(b'fixture source: never decoded')
     finished, scans, clocks, joined = [], [], [], []

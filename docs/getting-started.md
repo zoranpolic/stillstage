@@ -36,6 +36,10 @@ You get `out/first-cut.mp4` and `out/report.json`:
 
 The exit code is non-zero if the frame clock or the edge check fails.
 
+While a cut runs in a terminal, one line on stderr shows how many stills are prepared and rendered and
+which stage is running; it is cleared when the cut ends. Nothing extra is printed when the output is not a
+terminal. `STILLSTAGE_PROGRESS=1` forces the line on and `STILLSTAGE_PROGRESS=0` turns it off.
+
 ## Five-minute walkthrough: CSV to first cut
 
 Allow about five minutes to set up this small plan once dependencies are installed. That is a

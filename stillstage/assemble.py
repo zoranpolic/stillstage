@@ -77,6 +77,83 @@ JOIN_X264 = ['-preset', 'ultrafast', '-crf', '12']
 FINISH_X264 = ['-preset', 'veryfast', '-crf', '14']
 
 
+JOIN_LOOKAHEAD = 3
+JOIN_QUEUE_FRAMES = 48
+# Byte budget per reader queue: current shot + JOIN_LOOKAHEAD ahead = 4 queues. 48 frames fit at 540p
+# (about 37 MB each) and 1080p (about 149 MB each); at 4K a queue holds 13 frames. This bounds the queues,
+# not total memory (decoders, encoder and in-flight frames come on top).
+JOIN_QUEUE_BYTES = 160 * 1024 * 1024
+
+
+class _FrameReader:
+    """One shot's decoder, read on its own thread into a bounded queue of whole yuv420p frames."""
+
+    def __init__(self, path, RW, RH, fsz):
+        import queue
+        import threading
+        self.fsz = fsz
+        self.q = queue.Queue(maxsize=max(2, min(JOIN_QUEUE_FRAMES, JOIN_QUEUE_BYTES // fsz)))
+        self.stopped = threading.Event()
+        self.proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', path, '-vf', f'scale={RW}:{RH}', '-f', 'rawvideo',
+                                      '-pix_fmt', 'yuv420p', '-'], stdout=subprocess.PIPE)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _put(self, item):
+        import queue
+        while not self.stopped.is_set():
+            try:
+                self.q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self):
+        try:
+            while not self.stopped.is_set():
+                buf = self.proc.stdout.read(self.fsz)
+                if not buf:
+                    break
+                if len(buf) != self.fsz:
+                    self._put(RuntimeError('decoder returned a partial frame'))
+                    return
+                if not self._put(buf):
+                    return
+            if self.stopped.is_set():
+                return
+            self._put(None if self.proc.wait() == 0 else RuntimeError('decoder failed'))
+        except Exception as error:   # a broken pipe or similar ends this shot with an error for the joiner
+            self._put(RuntimeError(f'decoder read failed: {error}'))
+
+    def frames(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def stop(self):
+        """Stop the decoder and reader thread. Returns a list of problems (empty when both really ended)."""
+        self.stopped.set()
+        problems = []
+        if self.proc.poll() is None:
+            self.proc.kill()
+        try:
+            self.proc.wait(timeout=10)   # reap first: once the process is gone the reader's read() returns
+        except subprocess.TimeoutExpired:
+            problems.append(f'decoder {self.proc.pid} not reaped after kill')
+        try:
+            self.proc.stdout.close()
+        except Exception as error:
+            problems.append(f'decoder output close failed: {error}')
+        self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            problems.append('decoder reader thread still running')
+        return problems
+
 def join_exact(parts, out, fps=24, res=1080, transitions=None, encode_preset=None, encoder_cmd=None, max_frames=None):
     """Join without shortening: transitions replace the incoming shot's first N frames.
 
@@ -100,50 +177,70 @@ def join_exact(parts, out, fps=24, res=1080, transitions=None, encode_preset=Non
     enc = subprocess.Popen(encoder_cmd or ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{RW}x{RH}', '-r', str(fps),
                             '-i', '-', '-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '12'] if encode_preset else JOIN_X264), '-pix_fmt', 'yuv420p', out], stdin=subprocess.PIPE)
     previous, written, done = None, 0, False
+    # Decoders run ahead of the encoder (up to JOIN_LOOKAHEAD shots, JOIN_QUEUE_FRAMES frames each), so the
+    # per-shot ffmpeg start-up and decode overlap the encode instead of adding up shot after shot.
+    readers = {}
+    problems = []   # cleanup problems; every owned reader and the encoder are always targeted
+
+    def start(i):
+        if i < len(parts) and i not in readers:
+            readers[i] = _FrameReader(parts[i], RW, RH, fsz)
+
+    def stop(reader):
+        try:
+            problems.extend(reader.stop())
+        except Exception as error:
+            problems.append(f'reader stop failed: {error!r}')
+
+    def guarded(label, action):
+        try:
+            action()
+        except BrokenPipeError:
+            pass
+        except Exception as error:
+            problems.append(f'{label} failed: {error!r}')
     try:
-        for p, (kind, duration) in zip(parts, normalized):
+        for i, (p, (kind, duration)) in enumerate(zip(parts, normalized)):
             if max_frames is not None and written >= max_frames:
                 break
-            dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', p, '-vf', f'scale={RW}:{RH}', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
-                                   stdout=subprocess.PIPE)
+            for j in range(i, i + 1 + JOIN_LOOKAHEAD):
+                start(j)
+            reader = readers.pop(i)
             anchor, index = previous, 0
             try:
-                while True:
-                    buf = dec.stdout.read(fsz)
-                    if not buf:
-                        break
-                    if len(buf) != fsz:
-                        raise RuntimeError('decoder returned a partial frame')
+                for buf in reader.frames():
                     if index < duration:
                         buf = _transition_frame(anchor, buf, kind, index, duration, RW, RH)
                     enc.stdin.write(buf)
                     previous, index, written = buf, index + 1, written + 1
                     if max_frames is not None and written >= max_frames:
                         break
-                if max_frames is not None and written >= max_frames:
-                    continue   # trimmed: the decoder is stopped in finally
-                if dec.wait() != 0:
-                    raise RuntimeError('decoder failed')
             finally:
-                dec.stdout.close()
-                if dec.poll() is None:
-                    dec.kill()
-                    dec.wait()
+                stop(reader)
+        while readers:
+            stop(readers.pop(next(iter(readers))))
+        if problems:
+            raise RuntimeError('join cleanup failed: ' + '; '.join(problems))
         enc.stdin.close()
         if enc.wait() != 0:
             raise RuntimeError('encoder failed')
         done = True
-    finally:
+    except BaseException as primary:
+        cleanup_notes = problems
+        while readers:
+            stop(readers.pop(next(iter(readers))))
         if not done and enc.poll() is None:
-            enc.kill()   # before closing stdin, so a failed join never finishes a short but playable file
+            guarded('encoder kill', enc.kill)   # before closing stdin, so a failed join never finishes a playable file
         if not enc.stdin.closed:
-            try:
-                enc.stdin.close()
-            except BrokenPipeError:
-                pass
+            guarded('encoder input close', enc.stdin.close)
         if enc.poll() is None:
-            enc.kill()
-        enc.wait()
+            guarded('encoder kill', enc.kill)
+        guarded('encoder wait', lambda: enc.wait(timeout=10))
+        if cleanup_notes and not str(primary).startswith('join cleanup failed'):
+            primary.cleanup_problems = list(cleanup_notes)   # the original failure stays primary
+            if hasattr(primary, 'add_note'):
+                primary.add_note('join cleanup problems: ' + '; '.join(cleanup_notes))
+        raise
     return out
 
 

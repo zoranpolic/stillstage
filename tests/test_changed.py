@@ -42,8 +42,10 @@ def test_content_hash_and_dimensions_invalidate(tmp_path,monkeypatch):
 
 def test_real_cut_changed_reports_and_caption_only_rejoin(tmp_path,monkeypatch):
     import json
-    from stillstage import cut
+    from stillstage import cut, review
     source,calls=setup_backend(tmp_path,monkeypatch,low_stats())
+    monkeypatch.setattr(review,'review_sheet',lambda *a:None)
+    monkeypatch.setattr(review,'caption_sheet',lambda *a:None)
     joins=[];finishes=[];layouts=[]
     def join(parts,out,fps,res,**kwargs):
         joins.append((list(parts),fps,res,kwargs));return out

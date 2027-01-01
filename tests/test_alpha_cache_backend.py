@@ -1,5 +1,5 @@
 """Backend cache plumbing with no model inference or media rendering."""
-from stillstage import backends
+from stillstage import backends, prep
 from test_stage_timings import _shots, _write_scene
 
 
@@ -18,7 +18,7 @@ def test_draft_normal_share_raw_cache_but_not_layers(tmp_path, monkeypatch):
         backend.prepare_all(shots, str(tmp_path/'out'))
     assert observed[0][0] != observed[1][0]
     assert observed[0][1] == observed[1][1] == str(tmp_path/'out'/'matting')
-    assert [item[2] for item in observed] == [.5, 1.]
+    assert [item[2] for item in observed] == [prep.DRAFT_FILL_SCALE, 1.]
 
 
 def test_explicit_shared_cache_location(tmp_path, monkeypatch):

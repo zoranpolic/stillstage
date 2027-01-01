@@ -18,13 +18,57 @@ import numpy as np
 DEFAULT_MODELS = ('isnet-general-use', 'u2net')   # tried in order; the most confident cutout wins
 
 
-def _session(model=','.join(DEFAULT_MODELS)):
-    """One rembg session, or a list of them for a comma-separated model list (the best cutout is kept per still)."""
+def _session(model=','.join(DEFAULT_MODELS), accel=None):
+    """One rembg session, or a list of them for a comma-separated model list (the best cutout is kept per still).
+
+    accel='coreml' (drafts only, opt-in): run the same weights through onnxruntime's CoreML provider. Mattes
+    differ slightly from CPU, so the matte cache keys them apart (providers are part of the model identity).
+    Any failure keeps the CPU session.
+    """
     from rembg import new_session
     names = [m.strip() for m in str(model).split(',') if m.strip()]
-    # CPU only: same masks on every machine, and no waiting on a busy macOS Neural Engine compiler.
-    mk = lambda m: new_session(m, providers=['CPUExecutionProvider'])
-    return mk(names[0]) if len(names) == 1 else [mk(m) for m in names]
+    # CPU by default: same masks on every machine, and no waiting on a busy macOS Neural Engine compiler.
+    sessions = [new_session(m, providers=['CPUExecutionProvider']) for m in names]
+    if accel == 'coreml':
+        _accelerate_coreml(sessions)
+    return sessions[0] if len(sessions) == 1 else sessions
+
+
+def _accelerate_coreml(sessions, timeout=None):
+    """Swap each session's onnxruntime graph for a CoreML one, loading them in parallel.
+
+    Keeps the CPU graph on any failure, and for any load not finished within `timeout` seconds
+    (STILLSTAGE_COREML_TIMEOUT, default 60): a slow or stuck macOS model compiler never stalls a draft,
+    and a late load is discarded rather than swapped in mid-run. Returns the number of sessions swapped.
+    """
+    import threading
+    import onnxruntime as ort
+    if 'CoreMLExecutionProvider' not in ort.get_available_providers():
+        return 0
+    if timeout is None:
+        timeout = float(os.environ.get('STILLSTAGE_COREML_TIMEOUT', '') or 60)
+    built = [None] * len(sessions)
+
+    def load(i, sess):
+        path = getattr(getattr(sess, 'inner_session', None), '_model_path', None)
+        if not path:
+            return
+        try:
+            built[i] = ort.InferenceSession(path, providers=['CoreMLExecutionProvider', 'CPUExecutionProvider'])
+        except Exception:
+            pass
+    threads = [threading.Thread(target=load, args=(i, s), daemon=True) for i, s in enumerate(sessions)]
+    for t in threads:
+        t.start()
+    deadline = __import__('time').monotonic() + timeout
+    for t in threads:
+        t.join(max(0.0, deadline - __import__('time').monotonic()))
+    swapped = 0
+    for sess, t, graph in zip(sessions, threads, built):
+        if not t.is_alive() and graph is not None:
+            sess.inner_session = graph
+            swapped += 1
+    return swapped
 
 
 def cutout_score(a, min_area=0.004):
@@ -85,7 +129,7 @@ def find_heads(comp, min_prom=0.06):
 
 
 FILL_SCALE = 1.0   # plate fill resolution for normal cuts; drafts use DRAFT_FILL_SCALE
-DRAFT_FILL_SCALE = 0.5
+DRAFT_FILL_SCALE = 0.25
 
 
 def fill_plate(bgr, mask, scale=FILL_SCALE, radius=15):

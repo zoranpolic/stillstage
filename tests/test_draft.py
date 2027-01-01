@@ -128,3 +128,100 @@ def test_fused_join_stops_at_film_length_with_audio(tmp_path):
                                   out, 24, [], str(tmp_path / 'c'), 24, 180, str(audio), encode_preset='ultrafast')
     assemble.join_exact([str(part)], None, 24, 180, encoder_cmd=cmd, max_frames=24)   # 72 frames available
     assert qa.clock(out, 24)['clock_ok']
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
+def test_join_lookahead_keeps_order_and_fails_closed_on_a_broken_part(tmp_path):
+    import subprocess
+    import numpy as np
+    from stillstage import assemble
+    colors = ['red', 'green', 'blue', 'white', 'black']
+    parts = []
+    for i, c in enumerate(colors):
+        p = tmp_path / f'{i}.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'color=c={c}:s=320x180:r=24:d=0.5',
+                        '-pix_fmt', 'yuv420p', str(p)], check=True)
+        parts.append(str(p))
+    out = tmp_path / 'joined.mp4'
+    assemble.join_exact(parts, str(out), 24, 180, encode_preset='ultrafast')
+    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(out), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+                         check=True, capture_output=True).stdout
+    frames = np.frombuffer(raw, np.uint8).reshape(-1, 180, 320, 3)
+    assert len(frames) == 60
+    rgb = [frames[i * 12 + 6].reshape(-1, 3).mean(0) for i in range(5)]   # one sample inside each shot, in order
+    assert [int(np.argmax(c)) for c in rgb[:3]] == [0, 1, 2]
+    assert rgb[3].min() > 200 and rgb[4].max() < 30
+    broken = tmp_path / 'broken.mp4'
+    broken.write_bytes(b'not a video')
+    bad_out = tmp_path / 'bad.mp4'
+    with pytest.raises(RuntimeError):
+        assemble.join_exact(parts[:2] + [str(broken)] + parts[2:], str(bad_out), 24, 180, encode_preset='ultrafast')
+    # trimmed joins stop the readers that were started ahead and still finish
+    short = tmp_path / 'short.mp4'
+    assemble.join_exact(parts, str(short), 24, 180, encode_preset='ultrafast', max_frames=14)
+    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(short), '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                         check=True, capture_output=True).stdout
+    assert len(raw) // (180 * 320) == 14
+
+
+def test_join_queue_is_byte_budgeted():
+    from stillstage import assemble
+    size = lambda w, h: w * h * 3 // 2
+    cap = lambda fsz: max(2, min(assemble.JOIN_QUEUE_FRAMES, assemble.JOIN_QUEUE_BYTES // fsz))
+    assert cap(size(960, 540)) == 48 and cap(size(1920, 1080)) == 48
+    assert cap(size(3840, 2160)) == 13 and cap(size(7680, 4320)) == 3
+    assert 4 * cap(size(3840, 2160)) * size(3840, 2160) <= 4 * assemble.JOIN_QUEUE_BYTES
+
+
+def _color_parts(tmp_path, n=5):
+    import subprocess
+    parts = []
+    for i in range(n):
+        p = tmp_path / f'c{i}.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=gray:s=320x180:r=24:d=0.5',
+                        '-pix_fmt', 'yuv420p', str(p)], check=True)
+        parts.append(str(p))
+    return parts
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
+def test_join_cleanup_targets_every_reader_and_the_encoder_when_one_stop_fails(tmp_path, monkeypatch):
+    from stillstage import assemble
+    parts = _color_parts(tmp_path)
+    real_stop, stopped, encoders = assemble._FrameReader.stop, [], []
+    real_popen = assemble.subprocess.Popen
+
+    def popen(cmd, *a, **kw):
+        proc = real_popen(cmd, *a, **kw)
+        if '-i' in cmd and cmd[cmd.index('-i') + 1] == '-':
+            encoders.append(proc)
+        return proc
+    monkeypatch.setattr(assemble.subprocess, 'Popen', popen)
+
+    def stop(self):
+        problems = real_stop(self)
+        stopped.append(self.proc.pid)
+        if len(stopped) == 1:
+            raise OSError('injected stop failure')
+        return problems
+    monkeypatch.setattr(assemble._FrameReader, 'stop', stop)
+
+    def boom(*a, **k):
+        raise ValueError('primary failure')
+    monkeypatch.setattr(assemble, '_transition_frame', boom)
+    with pytest.raises(ValueError, match='primary failure') as info:        # original failure stays primary
+        assemble.join_exact(parts, str(tmp_path / 'x.mp4'), 24, 180, transitions=[None, {'type': 'dissolve', 'frames': 4}] + [None] * 3,
+                            encode_preset='ultrafast')
+    assert any('injected stop failure' in p for p in info.value.cleanup_problems)
+    assert len(stopped) == 5                                  # every decoder started (shot 1 reads ahead to shot 4)
+    assert encoders and all(e.poll() is not None for e in encoders)
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg tools')
+def test_join_fails_when_a_decoder_is_left_running(tmp_path, monkeypatch):
+    from stillstage import assemble
+    parts = _color_parts(tmp_path, 2)
+    real_stop = assemble._FrameReader.stop
+    monkeypatch.setattr(assemble._FrameReader, 'stop', lambda self: real_stop(self) + ['decoder reader thread still running'])
+    with pytest.raises(RuntimeError, match='join cleanup failed: .*thread still running'):
+        assemble.join_exact(parts, str(tmp_path / 'y.mp4'), 24, 180, encode_preset='ultrafast')

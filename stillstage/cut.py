@@ -1,6 +1,6 @@
 """Shot list -> first cut. See README for the shot-list format."""
 import json, os, time
-from . import assemble, backends, clips, qa, alpha_cache
+from . import assemble, backends, clips, progress, qa, alpha_cache
 from .captions import layout_captions
 from .risk import risk_decision
 
@@ -67,7 +67,18 @@ def _loadavg():
         return None
 
 
-def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False):
+def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None,
+        changed=False, draft=False):
+    """Cut a film from a shot list and return its report. On a terminal, stderr shows a live progress line."""
+    progress.start(prepared=0, rendered=0)
+    try:
+        return _cut(spec_path, out, backend=backend, workers=workers, res=res, limit=limit, font_path=font_path,
+                    smear=smear, renderer=renderer, changed=changed, draft=draft)
+    finally:
+        progress.done()
+
+
+def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False):
     # None means normal1080/fast2d, or fixed540/fast2d with draft. Explicit conflicts reject.
     if draft and (res not in (None, 540) or renderer not in (None, 'fast2d') or backend != 'local'):
         raise ValueError('draft requires local fast2d at540p')
@@ -90,6 +101,8 @@ def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_p
     be = backends.load(backend, workers=workers, renderer=renderer)
     if draft:
         be.draft = True
+    progress.total('rendered', sum(1 for s in shots if s.get('kind', 'still') == 'still'))
+    progress.stage('preparing and rendering stills')
     stage_start = time.perf_counter()
     if changed:
         if not isinstance(be, backends.LocalBackend):
@@ -199,6 +212,7 @@ def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_p
                     captions[k] = {key: v for key, v in c.items() if key != 'gutter'}
                     caption_report[k]['gutter'] = False
     stages['caption_layout_s'] = time.perf_counter() - stage_start
+    progress.stage('joining and encoding')
     parts = []
     tf = spec['title']['frames'] if spec.get('title') else 0
     stage_start = time.perf_counter()
@@ -227,12 +241,14 @@ def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_p
                         **dict(join_options, **({'max_frames': total} if spec.get('audio') else {})))
     stages['join_s'] = time.perf_counter() - stage_start
     stages['finish_s'] = 0.0   # fused into join_s
+    progress.stage('checking')
     stage_start = time.perf_counter()
     elapsed = time.perf_counter() - t0
     expected = spec.get('expected_frames') if (spec.get('expected_frames') and not limit) else total
     report = {
         'workers': getattr(be, 'workers', None), 'infer_concurrency': backends.INFER_CONCURRENCY if type(be) is backends.LocalBackend else None,
-        'single_encode': True,
+        'single_encode': True, 'draft_accel': (os.environ.get('STILLSTAGE_DRAFT_ACCEL', '').strip().lower() or None) if draft else None,
+        'inference_provider_priority': getattr(be, 'inference_provider_priority', None),
         'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
         'out': final, 'shots': len(shots), 'frames': total, 'film_seconds': round(total / fps, 3),
         'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),
