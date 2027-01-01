@@ -36,7 +36,7 @@ def test_unicode_quoted_csv_paths_and_cumulative_captions(plan_files, tmp_path, 
     assert (output.parent / spec['shots'][0]['src']).resolve().is_file()
     assert spec['captions'] == [{'text': 'Hello, 世界\nAgain', 'start': 0, 'end': 30},
                                 {'text': 'Last', 'start': 37, 'end': 49}]
-    assert spec['shots'][2]['preset'] == 'push'
+    assert 'preset' not in spec['shots'][2]   # empty preset: chosen from the picture at render
 
 
 @pytest.mark.parametrize('timing', ['0,', '-1,', 'NaN,', 'Infinity,', '1e2,', '0.1,',
@@ -148,3 +148,48 @@ def test_creates_missing_output_directories_after_validation(plan_files, tmp_pat
     spec = plan_csv(source, output)
     assert json.loads(output.read_text()) == spec
     assert (output.parent / spec['shots'][0]['src']).resolve().is_file()
+
+
+def test_plan_from_folder_splits_total_exactly_in_name_order(tmp_path):
+    from PIL import Image
+    from stillstage.plan import plan_dir
+    art = tmp_path / 'art'; art.mkdir()
+    for n in ('b.png', 'A.jpg', 'c.webp'):
+        Image.new('RGB', (64, 36)).save(art / n)
+    (art / 'notes.txt').write_text('x')
+    spec = plan_dir(art, tmp_path / 'out' / 'shots.json', 24, total=10)
+    assert [s['src'] for s in spec['shots']] == ['../art/A.jpg', '../art/b.png', '../art/c.webp']
+    assert [s['frames'] for s in spec['shots']] == [80, 80, 80]
+    assert all('preset' not in s for s in spec['shots'])
+    spec = plan_dir(art, tmp_path / 'out' / 's2.json', 24, seconds=2.5)
+    assert [s['frames'] for s in spec['shots']] == [60, 60, 60]
+
+
+def test_plan_from_folder_with_music_sets_soundtrack(tmp_path, monkeypatch):
+    import wave
+    from PIL import Image
+    from stillstage import plan as plan_mod
+    art = tmp_path / 'art'; art.mkdir()
+    for n in ('a.png', 'b.png'):
+        Image.new('RGB', (64, 36)).save(art / n)
+    song = tmp_path / 'song.wav'
+    with wave.open(str(song), 'w') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b'\0\0' * 8000 * 3)
+    monkeypatch.setattr('stillstage.music_timing.detect_onset_frames', lambda *a, **k: [])
+    out = tmp_path / 'o' / 'shots.json'
+    spec = plan_mod.plan_dir(art, out, 24, music=song)
+    assert [s['frames'] for s in spec['shots']] == [36, 36]
+    assert spec['audio'] == '../song.wav'
+    assert json.loads(out.read_text())['audio'] == '../song.wav'
+
+
+def test_quick_refuses_existing_plan_and_output_inside_stills(tmp_path):
+    from PIL import Image
+    from stillstage.cli import main
+    art = tmp_path / 'art'; art.mkdir()
+    Image.new('RGB', (64, 36)).save(art / 'a.png')
+    assert main(['quick', str(art), str(art / 'out')]) == 2
+    out = tmp_path / 'out'; out.mkdir()
+    (out / 'shots.json').write_text('{"edited": true}')
+    assert main(['quick', str(art), str(out)]) == 2
+    assert (out / 'shots.json').read_text() == '{"edited": true}'

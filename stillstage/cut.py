@@ -1,6 +1,6 @@
 """Shot list -> first cut. See README for the shot-list format."""
 import json, os, time
-from . import assemble, backends, clips, qa
+from . import assemble, backends, clips, qa, alpha_cache
 from .captions import layout_captions
 from .risk import risk_decision
 
@@ -32,6 +32,8 @@ def load_spec(path):
 
 def validate(spec):
     errs = []
+    if spec.get('caption_layout', 'overlay') not in ('overlay', 'gutter'):
+        errs.append('caption_layout must be overlay or gutter')
     for i, s in enumerate(spec['shots']):
         if s['kind'] not in ('still', 'clip', 'rig', 'talking'):
             errs.append(f'shot {i}: unknown kind {s["kind"]!r}')
@@ -57,8 +59,24 @@ def validate(spec):
         raise ValueError('; '.join(errs))
 
 
-def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path=None, smear=True):
+def _loadavg():
+    """1-minute load average (None where unavailable), so timings on a busy machine are not mistaken for tool speed."""
+    try:
+        return round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        return None
+
+
+def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False):
+    # None means normal1080/fast2d, or fixed540/fast2d with draft. Explicit conflicts reject.
+    if draft and (res not in (None, 540) or renderer not in (None, 'fast2d') or backend != 'local'):
+        raise ValueError('draft requires local fast2d at540p')
+    res = (540 if draft else 1080) if res is None else res
+    renderer = renderer or 'fast2d'
+    if draft:
+        smear = False
     t0 = time.perf_counter()
+    load_start = _loadavg()
     stages = {}
     shot_timings = {}
     out = os.path.abspath(out)
@@ -69,33 +87,61 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
     spec['shots'] = shots
     validate(spec)
 
-    be = backends.load(backend, workers=workers)
+    be = backends.load(backend, workers=workers, renderer=renderer)
+    if draft:
+        be.draft = True
     stage_start = time.perf_counter()
-    paths = be.render_stills(shots, out, fps, res)
-    stages['still_backend_wall_s'] = time.perf_counter() - stage_start
-    stages['prep_wall_s'] = getattr(be, 'prep_wall_s', None)
-    stage_start = time.perf_counter()
-    for i, s in enumerate(shots):
-        if paths[i]:
-            continue
+    if changed:
+        if not isinstance(be, backends.LocalBackend):
+            raise ValueError('--changed currently requires the local backend')
+        be.changed = True
+    def render_other(i, s):
         o = os.path.join(out, 'clips', f'{i:03d}-{s["name"]}.mp4')
         item_start = time.perf_counter()
         if s['kind'] == 'clip':
-            paths[i] = clips.render_clip(s, o, fps, res)
+            path = clips.render_clip(s, o, fps, res)
         elif s['kind'] == 'talking':
             from .talking import render_shot
-            paths[i] = render_shot(s, o, fps=fps, res=res)
+            path = render_shot(s, o, fps=fps, res=res)
         elif s['kind'] == 'rig':
             try:
                 from . import rig
             except ImportError as e:
                 raise RuntimeError('rig shots need the stillstage.rig module') from e
-            paths[i] = rig.render_shot(s, o, fps=fps, res=res)
+            path = rig.render_shot(s, o, fps=fps, res=res)
         else:
-            raise RuntimeError(f'backend returned no clip for still shot {s["name"]}')
-        shot_timings[i] = {'clip_or_rig_s': time.perf_counter() - item_start}
+            raise RuntimeError(f'unknown shot kind {s["kind"]!r}')
+        return path, time.perf_counter() - item_start
 
-    stages['clips_wall_s'] = time.perf_counter() - stage_start
+    # Imported clips, talking and rig shots render alongside the still backend instead of after it.
+    from concurrent.futures import ThreadPoolExecutor
+    # Only the local backend is known to leave non-still shots to us; others render them after, as before.
+    overlap = type(be) is backends.LocalBackend
+    others = [(i, s) for i, s in enumerate(shots) if s.get('kind', 'still') != 'still']
+    os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = {i: pool.submit(render_other, i, s) for i, s in others} if overlap else {}
+        try:
+            paths = be.render_stills(shots, out, fps, res)
+        except BaseException:
+            for future in pending.values():
+                future.cancel()
+            raise
+        if not overlap:
+            pending = {i: pool.submit(render_other, i, s) for i, s in others if not paths[i]}
+        stages['still_backend_wall_s'] = time.perf_counter() - stage_start
+        stages['prep_wall_s'] = getattr(be, 'prep_wall_s', None)
+        stage_start = time.perf_counter()
+        for i, future in pending.items():
+            if paths[i]:
+                future.cancel()
+                continue
+            paths[i], took = future.result()
+            shot_timings[i] = {'clip_or_rig_s': took}
+    for i, s in enumerate(shots):
+        if not paths[i]:
+            raise RuntimeError(f'backend returned no clip for still shot {s["name"]}')
+    stages['clips_wall_s'] = time.perf_counter() - stage_start   # waiting after the stills; renders overlap them
     stage_start = time.perf_counter()
     initial_scan, final_scan, fallback_attempts = None, None, []
     if smear:
@@ -112,6 +158,10 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
             selected = [p if i in fallback_attempts else None for i, p in enumerate(paths)]
             changed_scan = qa.smearscan(shots, selected, os.path.join(out, 'smear-after-safe'))
             by_name = {r['shot']: r for r in changed_scan['shots']}
+            if hasattr(be, 'confirm_safe'):
+                for i in fallback_attempts:
+                    row = by_name.get(shots[i]['name'])
+                    be.confirm_safe(i, shots, out, fps, res, bool(row and row.get('flag') is False))
             rows = [by_name.get(r['shot'], r) for r in initial_scan['shots']]
             final_scan = {'threshold_pct': initial_scan['threshold_pct'], 'shots': rows,
                           'flagged': [r['shot'] for r in rows if r['flag']]}
@@ -128,7 +178,26 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
         cursor += shot['frames']
     visible_captions = [dict(c, end=min(c['end'], cursor)) for c in spec.get('captions', [])
                         if c['start'] < cursor and c['end'] > c['start']]
-    captions, caption_report = layout_captions(visible_captions, contexts, res, font_path)
+    caption_mode = spec.get('caption_layout', 'overlay')
+    if caption_mode == 'gutter':
+        captions = [dict(c, caption_pos='bottom') for c in visible_captions]
+        caption_report = assemble.gutter_geometry(captions, res, font_path)
+    else:
+        captions, caption_report = layout_captions(visible_captions, contexts, res, font_path)
+    gutter_windows = []
+    if caption_mode == 'overlay':
+        for k, c in enumerate(captions):
+            if c.get('gutter') is True:   # a reviewer's per-cue choice: the gutter over the whole shots it spans
+                spans = [i for i, ctx in enumerate(contexts)
+                         if max(c['start'], ctx['out_start']) < min(c['end'], ctx['out_end'])]
+                if spans:
+                    captions[k] = dict(c, caption_pos='bottom')
+                    gutter_windows.append((min(contexts[i]['out_start'] for i in spans),
+                                           max(contexts[i]['out_end'] for i in spans)))
+                    caption_report[k].update(gutter=True, position='bottom', status='gutter')
+                else:   # over the title only: no shot to shrink, so draw it as a normal overlay caption
+                    captions[k] = {key: v for key, v in c.items() if key != 'gutter'}
+                    caption_report[k]['gutter'] = False
     stages['caption_layout_s'] = time.perf_counter() - stage_start
     parts = []
     tf = spec['title']['frames'] if spec.get('title') else 0
@@ -142,24 +211,41 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
     stage_start = time.perf_counter()
     transitions = ([None] if tf else []) + [s.get('transition') for s in shots]
     join_options = {'transitions': transitions} if any(transitions) else {}
-    raw = assemble.join_exact(parts, os.path.join(out, 'raw.mp4'), fps, res, **join_options)
+    if draft:
+        join_options['encode_preset'] = 'ultrafast'
+    finish_options = dict(({'encode_preset': 'ultrafast'} if draft else {}),
+                          **({'caption_layout': 'gutter'} if caption_mode == 'gutter' else {}),
+                          **({'gutter_windows': gutter_windows} if gutter_windows else {}))
+    # No intermediate raw.mp4: joined frames go straight into the finishing encoder (one encode).
+    final = os.path.join(out, 'first-cut.mp4')
+    cmd = assemble.finish_command(['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{res * 16 // 9}x{res}',
+                                   '-r', str(fps), '-i', '-'], final, total, captions,
+                                  os.path.join(out, 'captions'), fps, res, spec.get('audio'), font_path,
+                                  **finish_options)
+    # With audio, finish trims to the film length (-t); never write frames past it into the pipe.
+    assemble.join_exact(parts, None, fps, res, encoder_cmd=cmd,
+                        **dict(join_options, **({'max_frames': total} if spec.get('audio') else {})))
     stages['join_s'] = time.perf_counter() - stage_start
-    stage_start = time.perf_counter()
-    final = assemble.finish(raw, os.path.join(out, 'first-cut.mp4'), total, captions,
-                            os.path.join(out, 'captions'), fps, res, spec.get('audio'), font_path)
-    stages['finish_s'] = time.perf_counter() - stage_start
+    stages['finish_s'] = 0.0   # fused into join_s
     stage_start = time.perf_counter()
     elapsed = time.perf_counter() - t0
     expected = spec.get('expected_frames') if (spec.get('expected_frames') and not limit) else total
     report = {
+        'workers': getattr(be, 'workers', None), 'infer_concurrency': backends.INFER_CONCURRENCY if type(be) is backends.LocalBackend else None,
+        'single_encode': True,
+        'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
         'out': final, 'shots': len(shots), 'frames': total, 'film_seconds': round(total / fps, 3),
         'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),
+        'machine': {'cpus': os.cpu_count(), 'load_avg_1m_start': load_start, 'load_avg_1m_end': _loadavg()},
         'minutes_per_film_minute': round(elapsed / max(1e-9, total / fps), 2),
         **qa.clock(final, expected), **qa.dark_edge_frames(final, res),
     }
     stages['final_qa_s'] = time.perf_counter() - stage_start
     report['stage_timings'] = stages
     backend_timings = {r['index']: r for r in be.timing_report()} if hasattr(be, 'timing_report') else {}
+    if changed:
+        report['changed'] = {'reused': [r['index'] for r in backend_timings.values() if r.get('render_cache_hit')],
+                             'rendered': [r['index'] for r in backend_timings.values() if r.get('render_cache_hit') is False]}
     report['shot_timings'] = [{'index': i, 'shot': shot['name'], **backend_timings.get(i, {}),
                               **shot_timings.get(i, {})} for i, shot in enumerate(shots)]
     report['total_s'] = round(time.perf_counter() - t0, 3)
@@ -175,7 +261,38 @@ def cut(spec_path, out, backend='local', workers=3, res=1080, limit=0, font_path
         report['safe_smear_retries'] = [shots[i]['name'] for i in fallback_attempts]
     report['caption_layout'] = caption_report
     report['shot_risk'] = be.risk_report() if hasattr(be, 'risk_report') else []
+    # Shots where motion reveals the most fill: look at these first (ranking only, not a verdict).
+    # Damped shots stay listed by their undamped score: damping shrinks a bad fill, it does not repair it.
+    revealed = [max((r.get('show_through') or {}).get('revealed_pct') or 0.0,
+                    (r.get('show_through') or {}).get('undamped_revealed_pct') or 0.0) for r in report['shot_risk']]
+    report['review_first'] = [{'shot': r.get('shot'), 'revealed_pct': v, 'motion_scale': r.get('motion_scale')}
+                              for v, r in sorted(zip(revealed, report['shot_risk']), key=lambda t: -t[0])
+                              if v > 1.0 and r.get('actual_mode') == 'cutout_motion']
     report['safe_backend_supported'] = hasattr(be, 'rerender_safe')
+    try:
+        from .review import caption_sheet
+        report['caption_sheet'] = caption_sheet(final, captions, os.path.join(out, 'captions.jpg'))
+    except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
+        report['caption_sheet'] = None
+        report['caption_sheet_error'] = f'{type(exc).__name__}: {exc}'
+    mattings = set()
+    for d in getattr(be, 'layer_dirs', None) or []:
+        try:
+            with open(os.path.join(d, 'scene.json')) as f:
+                m = json.load(f).get('matting')
+        except (OSError, TypeError, ValueError):
+            continue
+        if m:
+            mattings.add(json.dumps(m, sort_keys=True))
+    report['matting_cache'] = alpha_cache.summary(os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or os.path.join(out, 'matting'))
+    report['matting'] = [json.loads(m) for m in sorted(mattings)]
+    try:
+        from .review import review_sheet
+        report['review_sheet'] = review_sheet(report, shots, paths, getattr(be, 'contexts', {}) or {},
+                                              os.path.join(out, 'review-first.jpg'))
+    except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
+        report['review_sheet'] = None
+        report['review_sheet_error'] = f'{type(exc).__name__}: {exc}'
     with open(os.path.join(out, 'report.json'), 'w') as f:
         json.dump(report, f, indent=1)
     return report

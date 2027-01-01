@@ -24,24 +24,22 @@ def _write_scene(directory):
     (Path(directory) / 'scene.json').write_text('{}')
 
 
-def test_parallel_unique_prep_thread_local_sessions_and_order(tmp_path, monkeypatch):
+def test_parallel_unique_prep_shares_one_session_and_order(tmp_path, monkeypatch):
     shots = _shots(tmp_path, 4)
     # Each wave requires both worker threads: serial preparation fails the barrier.
     barrier = threading.Barrier(2, timeout=5)
     lock = threading.Lock()
-    sessions, calls = {}, []
+    created, calls = [], []
 
     def session(model):
-        ident = threading.get_ident()
         token = object()
         with lock:
-            assert ident not in sessions
-            sessions[ident] = token
+            created.append(token)
         return token
 
-    def prepare(src, directory, token, overrides, overwrite):
+    def prepare(src, directory, token, overrides, overwrite, alpha_cache_dir=None):
         ident = threading.get_ident()
-        assert token is sessions[ident]
+        assert token is created[0]
         assert overwrite is True
         barrier.wait()
         with lock:
@@ -52,8 +50,8 @@ def test_parallel_unique_prep_thread_local_sessions_and_order(tmp_path, monkeypa
     monkeypatch.setattr(backends.prep, 'prepare', prepare)
     backend = LocalBackend(workers=2)
     dirs = backend.prepare_all(shots, str(tmp_path / 'out'))
-    assert len(sessions) == 2
-    assert len(set(sessions.values())) == 2
+    assert len(created) == 1                              # one model set for every prep thread
+    assert len({ident for _, ident, _, _ in calls}) == 2  # still two threads in parallel
     assert len(calls) == 4
     source_by_directory = {directory: src for src, _, _, directory in calls}
     assert [source_by_directory[directory] for directory in dirs] == [s['src'] for s in shots]
@@ -78,7 +76,7 @@ def test_shared_source_dedup_cache_and_override_separation(tmp_path, monkeypatch
     calls, sessions = [], []
     monkeypatch.setattr(backends.prep, '_session', lambda model: sessions.append(object()) or sessions[-1])
 
-    def prepare(src, directory, session, overrides, overwrite):
+    def prepare(src, directory, session, overrides, overwrite, alpha_cache_dir=None):
         calls.append((src, directory, overrides))
         _write_scene(directory)
 
@@ -109,7 +107,14 @@ def test_parallel_prep_failure_propagates(tmp_path, monkeypatch):
         LocalBackend(workers=2).prepare_all(shots, str(tmp_path / 'out'))
 
 
-def test_cut_report_stage_and_shot_timings(tmp_path, monkeypatch):
+@pytest.mark.parametrize('external_cache', [False, True, 'empty'])
+def test_cut_report_stage_and_shot_timings(tmp_path, monkeypatch, external_cache):
+    monkeypatch.delenv('STILLSTAGE_ALPHA_CACHE_DIR', raising=False)
+    if external_cache:
+        cache = tmp_path / ('out/matting' if external_cache == 'empty' else 'shared-matting')
+        cache.mkdir(parents=True)
+        (cache / ('a' * 64 + '.npz')).write_bytes(b'published-entry')
+        monkeypatch.setenv('STILLSTAGE_ALPHA_CACHE_DIR', '' if external_cache == 'empty' else str(cache))
     cut = importlib.import_module('stillstage.cut')
     shots = _shots(tmp_path, 1)
     shots.append({**shots[0], 'name': 'neutral-clip', 'kind': 'clip'})
@@ -124,8 +129,9 @@ def test_cut_report_stage_and_shot_timings(tmp_path, monkeypatch):
     monkeypatch.setattr(cut.backends, 'load', lambda *a, **kw: Backend())
     monkeypatch.setattr(cut.clips, 'render_clip', lambda shot, out, *a: out)
     monkeypatch.setattr(cut, 'layout_captions', lambda *a: ([], {}))
-    monkeypatch.setattr(cut.assemble, 'join_exact', lambda parts, out, *a: out)
+    monkeypatch.setattr(cut.assemble, 'join_exact', lambda parts, out, *a, **kw: out)
     monkeypatch.setattr(cut.assemble, 'finish', lambda raw, out, *a: out)
+    monkeypatch.setattr(cut.assemble, 'finish_command', lambda *a, **kw: ['ffmpeg'])
     monkeypatch.setattr(cut.qa, 'clock', lambda *a: {'clock_ok': True})
     monkeypatch.setattr(cut.qa, 'dark_edge_frames', lambda *a: {'dark_edge_ok': True})
     spec = tmp_path / 'neutral-spec.json'
@@ -143,6 +149,8 @@ def test_cut_report_stage_and_shot_timings(tmp_path, monkeypatch):
     assert rows[0]['prep_cache_hit'] is True
     assert rows[1]['clip_or_rig_s'] >= 0
     assert report['total_s'] >= 0
+    assert report['matting_cache'] == ({'entries': 1, 'bytes': 15, 'MB': .000015, 'scan_complete': True}
+                                        if external_cache else {'entries': 0, 'bytes': 0, 'MB': 0.0, 'scan_complete': True})
 
 
 def test_render_cache_and_retry_timing_records(tmp_path, monkeypatch):
@@ -177,3 +185,124 @@ def test_render_cache_and_retry_timing_records(tmp_path, monkeypatch):
     assert forced['render_cache_hit'] is False
     assert forced['render_s'] >= cached['render_s']
     assert len(renders) == 2
+
+
+def test_default_workers_is_six_capped_by_cpu_count():
+    import os
+    from stillstage import backends
+    assert backends.DEFAULT_WORKERS == min(6, os.cpu_count() or 1)
+    assert backends.load('local').workers == backends.DEFAULT_WORKERS
+    assert backends.load('local', workers=None).workers == backends.DEFAULT_WORKERS
+    assert backends.load('local', workers=2).workers == 2
+
+
+def test_limit_inference_bounds_concurrent_predicts_and_keeps_objects():
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from stillstage import backends
+
+    state = {'active': 0, 'peak': 0}
+    lock = threading.Lock()
+
+    class Session:
+        inner_session = object()
+
+        def predict(self, x):
+            with lock:
+                state['active'] += 1
+                state['peak'] = max(state['peak'], state['active'])
+            time.sleep(0.02)
+            with lock:
+                state['active'] -= 1
+            return x
+
+    a, b = Session(), Session()
+    same = backends._limit_inference([a, b], 2)
+    assert same[0] is a and same[1] is b and type(a) is Session and a.inner_session is Session.inner_session
+    with ThreadPoolExecutor(6) as pool:
+        assert list(pool.map(lambda k: (a if k % 2 else b).predict(k), range(12))) == list(range(12))
+    assert state['peak'] == 2     # one shared gate across both models, and it is actually reached
+    assert backends._limit_inference(a, None) is a
+
+
+def test_prepared_layers_are_not_reused_after_inference_library_or_weight_change(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from stillstage import prep
+    active = {'rembg': '1.0', 'weight': b'weights-v1'}
+    calls = []
+    real_version = importlib.metadata.version
+    monkeypatch.setattr(importlib.metadata, 'version',
+                        lambda pkg: active['rembg'] if pkg in ('rembg', 'onnxruntime') else real_version(pkg))
+    home = tmp_path / 'u2net'
+    home.mkdir()
+    monkeypatch.setattr(prep, '_existing_weight_path',
+                        lambda name: str(home / (name + '.onnx')) if (home / (name + '.onnx')).exists() else None)
+    monkeypatch.setattr(prep, '_session', lambda model: [SimpleNamespace(model_name='mock')])
+
+    def prepare(source, out, session, *a, **kw):
+        Path(out).mkdir(parents=True, exist_ok=True)
+        calls.append(dict(active))
+        (Path(out) / 'scene.json').write_text('{}')
+    monkeypatch.setattr(prep, 'prepare', prepare)
+    src = tmp_path / 'source.png'
+    src.write_bytes(b'not decoded')
+    shot = {'src': str(src), 'frames': 24, 'name': 'neutral'}
+
+    def run():
+        (home / 'mock.onnx').write_bytes(active['weight'])
+        be = LocalBackend(workers=1, cutout_model='mock')
+        dirs = be.prepare_all([shot], str(tmp_path / 'out'))
+        return dirs[0], be.timing_report()[0]['prep_cache_hit']
+
+    first = run()
+    assert run() == (first[0], True) and len(calls) == 1          # unchanged: reused
+    active['rembg'] = '2.0'
+    changed_lib = run()
+    assert changed_lib[0] != first[0] and changed_lib[1] is False and len(calls) == 2
+    active['weight'] = b'weights-v2-different'
+    changed_weight = run()
+    assert changed_weight[0] not in (first[0], changed_lib[0]) and changed_weight[1] is False and len(calls) == 3
+
+    # A weight that cannot be located never allows reuse, run after run.
+    active['weight'] = None
+    (home / 'mock.onnx').unlink()
+    def run_missing():
+        be = LocalBackend(workers=1, cutout_model='mock')
+        be.prepare_all([shot], str(tmp_path / 'out'))
+        return be.timing_report()[0]['prep_cache_hit']
+    assert run_missing() is False and run_missing() is False and len(calls) == 5
+
+
+@pytest.mark.real_weight_lookup
+def test_existing_weight_path_uses_rembg_resolver_without_downloading(monkeypatch, tmp_path):
+    import sys, types
+    from stillstage import prep
+    nested = tmp_path / 'models' / 'u2net' / 'u2net.onnx'
+    nested.parent.mkdir(parents=True)
+    nested.write_bytes(b'x')
+
+    class New:
+        @classmethod
+        def name(cls, *a, **k): return 'u2net'
+        @classmethod
+        def resolve_existing(cls, fname, *a, **k):
+            return str(nested) if nested.exists() else None
+        @classmethod
+        def download_models(cls, *a, **k): raise AssertionError('must not download')
+
+    class Old:
+        @classmethod
+        def name(cls, *a, **k): return 'isnet-general-use'
+        @classmethod
+        def u2net_home(cls, *a, **k): return str(tmp_path / 'flat')
+        @classmethod
+        def download_models(cls, *a, **k): raise AssertionError('must not download')
+
+    mod = types.ModuleType('rembg.sessions')
+    mod.sessions_class = [New, Old]
+    monkeypatch.setitem(sys.modules, 'rembg.sessions', mod)
+    assert prep._existing_weight_path('u2net') == str(nested)
+    assert prep._existing_weight_path('isnet-general-use') is None        # old layout, file absent
+    (tmp_path / 'flat').mkdir(); (tmp_path / 'flat' / 'isnet-general-use.onnx').write_bytes(b'y')
+    assert prep._existing_weight_path('isnet-general-use') == str(tmp_path / 'flat' / 'isnet-general-use.onnx')
+    assert prep._existing_weight_path('custom') is None

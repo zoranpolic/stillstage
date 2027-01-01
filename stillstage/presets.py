@@ -45,18 +45,47 @@ def choose_preset(W, H, actors, requested=None):
             result['reason'] = 'invalid_actor_bounds'
             return result
         boxes.append(box)
-    if len(boxes) > 1:
-        result['reason'] = 'multiple_components_hold'
-        return result
-    x, y, w, h = boxes[0]
-    if w >= .45 * W or w * h >= .18 * W * H:
-        result['reason'] = 'wide_or_merged_component_hold'
-        return result
-    left, right = x / W, (W - x - w) / W
-    if abs(left - right) >= .20:
-        result.update(preset='panR' if right > left else 'panL', reason='pan_toward_open_side')
+    # Composition: move toward where the faces are. Head boxes weigh by area (closer faces matter more);
+    # components without head estimates count by their own box.
+    points = []
+    for a, box in zip(figures, boxes):
+        def valid_head(h):
+            return (isinstance(h, (list, tuple)) and len(h) == 4
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                            and math.isfinite(v) for v in h)
+                    and h[2] > 0 and h[3] > 0
+                    and math.isfinite(h[0] + h[2] / 2)
+                    and math.isfinite(h[2] * h[3])
+                    and math.isfinite((h[0] + h[2] / 2) * (h[2] * h[3])))
+        heads = [h for h in (a.get('heads') or []) if valid_head(h)]
+        for hx, hy, hw, hh in heads or [box]:
+            points.append((hx + hw / 2, hw * hh))
+    weighted = sum(px * wt for px, wt in points)
+    weight = sum(wt for _, wt in points)
+    if not math.isfinite(weighted) or not math.isfinite(weight):
+        # Even individually finite head contributions can overflow in aggregate.
+        points = [(x + w / 2, w * h) for x, y, w, h in boxes]
+        weighted = sum(px * wt for px, wt in points)
+        weight = sum(wt for _, wt in points)
+    cx = weighted / max(1e-9, weight)
+    if not math.isfinite(cx):
+        cx = W / 2  # conservative centred choice for pathological actor geometry
+    x0 = min(b[0] for b in boxes)
+    x1 = max(b[0] + b[2] for b in boxes)
+    offset, span = cx / W - 0.5, (x1 - x0) / W
+    result['subject_x'] = round(cx / W, 3)
+    if len(boxes) == 1 and span < .45:
+        x, _, w, _ = boxes[0]
+        left, right = x / W, (W - x - w) / W
+        if abs(left - right) >= .20:   # a lone figure walks into the open side
+            result.update(preset='panR' if right > left else 'panL', reason='pan_toward_open_side')
+            return result
+    if abs(offset) >= .07:
+        result.update(preset='pushR' if offset > 0 else 'pushL', reason='push_toward_faces')
+    elif span >= .85:
+        result.update(preset='pull', reason='reveal_wide_centered_group')
     else:
-        result.update(preset='push', reason='single_compact_component')
+        result.update(preset='push', reason='push_into_centered_group')
     return result
 
 
@@ -201,11 +230,12 @@ def camera_path(W, H, actors, preset, frames, aspect=ASPECT, motion=None):
     return out
 
 
-def actor_motion(actor, W, H, frames, fps, preset, seed_phase):
+def actor_motion(actor, W, H, frames, fps, preset, seed_phase, amount=1.0):
     """Idle acting for one actor: [(rotation_deg, scale_x, scale_y, dx_px)] per frame.
 
     Weight-shift sway plus breathing. Props do not move. Very large pieces (usually several figures the
     cutout merged) move gently. dx is depth parallax against the camera pan: lower (nearer) actors slide more.
+    amount scales all idle motion (1 = normal); fill-aware planning lowers it when motion reveals much fill.
     """
     if preset == 'full':
         return [(0, 1, 1, 0)] * frames
@@ -216,6 +246,7 @@ def actor_motion(actor, W, H, frames, fps, preset, seed_phase):
     _, _, x0, x1 = PRESETS[preset]
     depth = actor['base'][1] / H
     k = 0 if prop else (0.15 if big else 0.6)   # props stay fixed to the background; only the camera moves
+    sway, breath, k = sway * amount, breath * amount, k * amount
     out = []
     for f in range(frames):
         t = f / fps

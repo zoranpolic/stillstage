@@ -79,3 +79,20 @@ The source and prepared layers stay unchanged. Selections are temporary until co
 exclusions can affect overlapping actors, and preparing again with exclusions can change actor indexes.
 Outlines describe existing cutout estimates, not verified anatomy or segmentation ground truth.
 
+## From a folder of stills
+
+`stillstage plan art/ shots.json --total 24` writes a shot list from every still in `art/` (PNG, JPEG or
+WebP, in name order), splitting 24 seconds into exact frames. Use `--seconds 4` for a fixed length per
+still, or `--music song.wav` to split the song's length and snap cuts to its beats. Moves are left out, so
+each shot's camera move is chosen from its picture at render time; add captions or moves by editing the
+JSON. In a CSV plan, an empty `preset` also means "choose from the picture".
+
+## One step: folder (and song) to first cut
+
+`stillstage quick art/ out/ --music song.wav` plans the folder against the song (its length, cuts snapped
+to beats, the song as soundtrack) and cuts it: `out/shots.json`, `out/first-cut.mp4`, `out/report.json` and,
+when something needs a look, `out/review-first.jpg`. Without `--music` use `--seconds` or `--total`; `--draft` makes a 540p preview. quick refuses an
+existing `out/shots.json` (it may hold your edits) unless `--overwrite`, and an output folder inside the
+stills folder. Edit `out/shots.json` and run `stillstage cut out/shots.json out/` to refine; unchanged
+shots are reused. With music the cut length is the song's length rounded to whole frames (within half a
+frame). quick exits non-zero when the clock or edge checks fail.

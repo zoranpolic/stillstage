@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stillstage"
-version = "0.2.0"
+version = "0.3.0"
 description = "Turn still pictures and a shot list into a moving, captioned first cut: cutout motion, camera moves, lip-sync to vocals, frame-exact assembly and automatic checks."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -19,9 +19,9 @@ classifiers = [
 dependencies = ["numpy>=1.23", "pillow>=10.1", "opencv-python-headless>=4.8"]
 
 [project.optional-dependencies]
-cutout = ["rembg>=2.0.50", "onnxruntime>=1.16"]
+cutout = ["rembg>=2.0.61,<=2.0.91", "onnxruntime>=1.16"]
 lipsync = ["soundfile>=0.12"]
-all = ["rembg>=2.0.50", "onnxruntime>=1.16", "soundfile>=0.12"]
+all = ["rembg>=2.0.61,<=2.0.91", "onnxruntime>=1.16", "soundfile>=0.12"]
 dev = ["pytest>=7"]
 
 [project.scripts]
@@ -37,4 +37,4 @@ include = ["stillstage*"]
 stillstage = ["blender/*.py", "rig/*.json"]
 
 [tool.pytest.ini_options]
-markers = ["blender: neutral integration tests needing Blender and FFmpeg (slow; no cutout model)"]
+markers = ["blender: neutral integration tests needing Blender and FFmpeg (slow; no cutout model)", "real_weight_lookup: use the real rembg weight lookup"]

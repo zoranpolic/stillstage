@@ -12,12 +12,13 @@ def actor(box, prop=False):
 
 
 @pytest.mark.parametrize('boxes,expected,reason', [
-    ([[850, 200, 200, 500]], 'push', 'single_compact_component'),
+    ([[850, 200, 200, 500]], 'push', 'push_into_centered_group'),
     ([[150, 200, 200, 500]], 'panR', 'pan_toward_open_side'),
     ([[1500, 200, 200, 500]], 'panL', 'pan_toward_open_side'),
-    ([[200, 200, 200, 500], [1300, 200, 200, 500]], 'hold', 'multiple_components_hold'),
-    ([[200, 200, 1500, 500]], 'hold', 'wide_or_merged_component_hold'),
-    ([[700, 0, 500, 1000]], 'hold', 'wide_or_merged_component_hold'),
+    ([[200, 200, 200, 500], [1300, 200, 200, 500]], 'push', 'push_into_centered_group'),
+    ([[100, 200, 200, 500], [1300, 200, 500, 500]], 'pushR', 'push_toward_faces'),
+    ([[100, 200, 1750, 500]], 'pull', 'reveal_wide_centered_group'),
+    ([[700, 0, 500, 1000]], 'push', 'push_into_centered_group'),
     ([], 'hold', 'no_non_prop_actor_bounds'),
 ])
 def test_composition(boxes, expected, reason):
@@ -73,6 +74,8 @@ def test_backend_records_choice_in_risk_report(tmp_path, monkeypatch):
     (directory / 'plate.png').write_bytes(b'fixture')
     (tmp_path / 'clips').mkdir()
     monkeypatch.setattr('stillstage.backends.motion.render_shot', lambda *a: __import__('pathlib').Path(a[2]).write_bytes(b'clip'))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'neutral.png').write_bytes(b'fixture')   # every render now binds its actor layers' bytes
     backend = LocalBackend()
     shot = {'name': 'neutral', 'src': str(directory / 'plate.png'), 'frames': 5, 'safe': False}
     backend._render_one(0, shot, str(directory), str(tmp_path), 24, 1080)

@@ -6,18 +6,41 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='stillstage', description='Turn still pictures and a shot list into a moving first cut.')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
-    plan = sub.add_parser('plan', help='CSV shot timings -> shots.json (no rendering)')
-    plan.add_argument('csv'); plan.add_argument('out')
+    w = sub.add_parser('watch', help='rebuild serial draft previews when input content changes')
+    w.add_argument('shots'); w.add_argument('--out')
+    w.add_argument('--res', type=int, default=540); w.add_argument('--backend', default='local')
+    w.add_argument('--poll', type=float, default=1.); w.add_argument('--debounce', type=float, default=1.)
+
+    plan = sub.add_parser('plan', help='CSV shot timings, or a folder of stills -> shots.json (no rendering)')
+    plan.add_argument('csv', help='CSV plan, or a folder of still images (name order)'); plan.add_argument('out')
+    plan.add_argument('--seconds', type=float, default=4.0, help='folder input: seconds per still')
+    plan.add_argument('--total', type=float, default=None, help='folder input: total seconds, split evenly')
     plan.add_argument('--fps', type=int, default=24)
     plan.add_argument('--music', help='supplied PCM WAV for optional onset-aligned boundaries')
     plan.add_argument('--snap-frames', type=int, default=None, help='maximum boundary shift (default: 3 with --music)')
     plan.add_argument('--overwrite', action='store_true', help='replace an existing output JSON')
 
+    q = sub.add_parser('quick', help='folder of stills [+ song WAV] -> planned and cut first-cut.mp4 in one step')
+    q.add_argument('folder'); q.add_argument('out')
+    q.add_argument('--music', help='PCM WAV: soundtrack, total length and beat-snapped cuts')
+    q.add_argument('--seconds', type=float, default=4.0, help='seconds per still without music')
+    q.add_argument('--total', type=float, default=None, help='total seconds, split evenly')
+    q.add_argument('--fps', type=int, default=24)
+    q.add_argument('--draft', action='store_true', help='540p ultrafast preview (see cut --draft)')
+    q.add_argument('--overwrite', action='store_true', help='replace an existing out/shots.json')
+    e = sub.add_parser('export', help='explicit rendered clips -> editor timeline, EDL and SRT')
+    e.add_argument('shots'); e.add_argument('clips', help='JSON list of rendered clip paths, relative to this file')
+    e.add_argument('out')
+
     c = sub.add_parser('cut', help='shot list -> first-cut.mp4 with captions and a QA report')
     c.add_argument('shots'); c.add_argument('out')
     c.add_argument('--backend', default='local', help="'local' or package.module:factory")
-    c.add_argument('--workers', type=int, default=3); c.add_argument('--res', type=int, default=1080)
+    c.add_argument('--renderer', default=None, choices=['fast2d', 'blender'],
+                   help='still-shot renderer: fast2d (2D compositing, no Blender needed) or blender')
+    c.add_argument('--workers', type=int, default=None, help='prep/render threads (default: 6, or fewer on smaller machines)'); c.add_argument('--res', type=int, default=None)
     c.add_argument('--limit', type=int, default=0, help='only the first N shots')
+    c.add_argument('--changed', action='store_true', help='reuse verified unchanged local still clips and report reused/rendered indexes')
+    c.add_argument('--draft', action='store_true', help='540p fast2d ultrafast preview; skips post-render smear only')
     c.add_argument('--font'); c.add_argument('--no-smear', action='store_true')
 
     p = sub.add_parser('prep', help='still -> actor layers + clean plate')
@@ -27,6 +50,7 @@ def main(argv=None):
     m = sub.add_parser('motion', help='prepared layers -> one moving shot')
     m.add_argument('layers'); m.add_argument('out'); m.add_argument('--seconds', type=float, default=5)
     m.add_argument('--preset', help='camera preset (default: composition auto-choice)'); m.add_argument('--fps', type=int, default=24); m.add_argument('--res', type=int, default=1080)
+    m.add_argument('--renderer', default='fast2d', choices=['fast2d', 'blender'])
 
     v = sub.add_parser('visemes', help='vocal stem -> mouth poses + blinks for a rig')
     v.add_argument('wav'); v.add_argument('out'); v.add_argument('--fps', type=int, default=24); v.add_argument('--seed', type=int, default=7)
@@ -47,13 +71,106 @@ def main(argv=None):
     sub.add_parser('presets', help='list camera presets')
     a = ap.parse_args(argv)
 
+    if a.cmd == 'export':
+        from pathlib import Path
+        from .editor_export import export_editor
+        try:
+            manifest = Path(a.clips).resolve()
+            paths = json.loads(manifest.read_text(encoding='utf-8'))
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise ValueError('clips JSON must be a list of paths')
+            paths = [manifest.parent / p for p in paths]
+            spec = json.loads(Path(a.shots).read_text(encoding='utf-8'))
+            print(json.dumps(export_editor(spec, paths, a.out)))
+        except (OSError, ValueError, KeyError) as exc:
+            ap.error(str(exc))
+        return 0
+    if a.cmd == 'watch':
+        from .watch import watch
+        watch(a.shots, a.out, res=a.res, backend=a.backend, poll=a.poll, debounce=a.debounce)
+        return 0
+    if a.cmd == 'quick':
+        from pathlib import Path
+        from .plan import plan_dir
+        from .cut import cut
+        folder, out = Path(a.folder).resolve(), Path(a.out).resolve()
+        if out == folder or folder in out.parents or out in folder.parents:
+            print('quick: the output folder must be outside the stills folder (and not contain it)', file=sys.stderr)
+            return 2
+        if out.exists() and not out.is_dir():
+            print(f'quick: output is not a directory: {out}', file=sys.stderr)
+            return 2
+        shots = out / 'shots.json'
+        from .plan import IMAGE_SUFFIXES
+        inputs = {'folder': str(folder), 'fps': a.fps, 'seconds': a.seconds, 'total': a.total,
+                  'music': str(Path(a.music).resolve()) if a.music else None,
+                  'stills': sorted((p.name for p in folder.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES),
+                                   key=str.casefold) if folder.is_dir() else None}
+        # A folder holding only an earlier quick draft (its plan, draft/ and the shared matting/) is ours:
+        # cut again from that plan, so a normal cut after a draft reuses the draft's model mattes.
+        follow_on = (not a.overwrite and out.is_dir() and (out / 'draft' / 'report.json').is_file()
+                     and shots.is_file()
+                     and {p.name for p in out.iterdir()} <= {'shots.json', 'draft', 'matting', 'quick.json'})
+        if follow_on:
+            try:
+                before = json.loads((out / 'quick.json').read_text())
+            except (OSError, ValueError):
+                before = None
+            if before != inputs:
+                print(f'quick: the stills folder or options differ from the draft in {out}; '
+                      'pass --overwrite to plan again', file=sys.stderr)
+                return 2
+        elif shots.exists() and not a.overwrite:
+            print(f'quick: {shots} exists (maybe edited); refine with `stillstage cut {shots} {out} --changed` '
+                  '(re-renders only the shots you changed) or pass --overwrite to plan again', file=sys.stderr)
+            return 2
+        elif out.is_dir() and any(out.iterdir()) and not a.overwrite:
+            print(f'quick: output directory is not empty: {out}; pass --overwrite explicitly', file=sys.stderr)
+            return 2
+        out.mkdir(parents=True, exist_ok=True)
+        try:
+            if follow_on:
+                spec = json.load(open(shots))
+                print(f'quick: cutting again from {shots} (kept from the draft)', file=sys.stderr)
+            else:
+                spec = plan_dir(folder, shots, a.fps, seconds=a.seconds, total=a.total, overwrite=a.overwrite,
+                                music=a.music)
+                (out / 'quick.json').write_text(json.dumps(inputs, indent=1))
+        except (OSError, ValueError) as exc:
+            print(f'quick: {exc}', file=sys.stderr)
+            return 2
+        target = out / 'draft' if a.draft else out
+        target.mkdir(exist_ok=True)
+        import os
+        saved = os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR')
+        if not saved:   # draft and normal share out/matting (an empty value counts as unset)
+            os.environ['STILLSTAGE_ALPHA_CACHE_DIR'] = str(out / 'matting')
+        try:
+            report = cut(str(shots), str(target), draft=a.draft)
+        finally:
+            if saved is None:
+                os.environ.pop('STILLSTAGE_ALPHA_CACHE_DIR', None)
+            elif not saved:
+                os.environ['STILLSTAGE_ALPHA_CACHE_DIR'] = saved
+        ok = report['clock_ok'] and not report['dark_top_frames'] and not report['dark_bottom_frames']
+        print(f"{len(spec['shots'])} shots, {report['frames']} frames, clock {'ok' if report['clock_ok'] else 'FAILED'}, "
+              f"edges {'ok' if not (report['dark_top_frames'] or report['dark_bottom_frames']) else 'FAILED'}, "
+              f"{report['total_s']:.1f} s -> {target / 'first-cut.mp4'}")
+        if report.get('review_sheet'):
+            print(f"review first: {report['review_sheet']}")
+        return 0 if ok else 1
     if a.cmd == 'plan':
         from .plan import plan_csv
         try:
             if a.snap_frames is not None and not a.music:
                 raise ValueError('--snap-frames requires --music')
-            spec = plan_csv(a.csv, a.out, a.fps, overwrite=a.overwrite,
-                            music=a.music, snap_frames=3 if a.snap_frames is None else a.snap_frames)
+            snap = 3 if a.snap_frames is None else a.snap_frames
+            if __import__("pathlib").Path(a.csv).is_dir():
+                from .plan import plan_dir
+                spec = plan_dir(a.csv, a.out, a.fps, seconds=a.seconds, total=a.total, overwrite=a.overwrite,
+                                music=a.music, snap_frames=snap)
+            else:
+                spec = plan_csv(a.csv, a.out, a.fps, overwrite=a.overwrite, music=a.music, snap_frames=snap)
         except (OSError, ValueError) as exc:
             ap.error(str(exc))
         print(f"{len(spec['shots'])} shots, {sum(s['frames'] for s in spec['shots'])} frames")
@@ -61,7 +178,7 @@ def main(argv=None):
             print(json.dumps(spec['music_timing']))
     elif a.cmd == 'cut':
         from .cut import cut
-        rep = cut(a.shots, a.out, a.backend, a.workers, a.res, a.limit, a.font, not a.no_smear)
+        rep = cut(a.shots, a.out, a.backend, a.workers, a.res, a.limit, a.font, not a.no_smear, a.renderer, changed=a.changed, draft=a.draft)
         print(json.dumps(rep, indent=1))
         return 0 if rep['clock_ok'] and not rep['dark_top_frames'] and not rep['dark_bottom_frames'] else 1
     if a.cmd == 'prep':
@@ -70,7 +187,7 @@ def main(argv=None):
         print(len(sc['actors']), 'actors')
     elif a.cmd == 'motion':
         from .motion import render_shot
-        render_shot(a.layers, int(round(a.seconds * a.fps)), a.out, a.preset, a.fps, a.res)
+        render_shot(a.layers, int(round(a.seconds * a.fps)), a.out, a.preset, a.fps, a.res, renderer=a.renderer)
     elif a.cmd == 'visemes':
         from . import visemes
         track = visemes.poses_from_states(visemes.states_from_wav(a.wav, a.fps), a.fps, a.seed)

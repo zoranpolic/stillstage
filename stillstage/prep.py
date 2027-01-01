@@ -84,12 +84,170 @@ def find_heads(comp, min_prom=0.06):
     return sorted(heads)
 
 
-def best_alpha(src, sessions, min_area=0.004):
-    """Run each cutout session and keep the alpha with the lowest cutout_score. Returns (alpha, index, scores)."""
+FILL_SCALE = 1.0   # plate fill resolution for normal cuts; drafts use DRAFT_FILL_SCALE
+DRAFT_FILL_SCALE = 0.5
+
+
+def fill_plate(bgr, mask, scale=FILL_SCALE, radius=15):
+    """Telea fill of mask > 0. Below scale 1 the fill is computed on a downscaled copy and only the masked
+    pixels take the upscaled result: Telea time grows with pixels and radius squared, and the fill is a soft
+    smear either way (about 10x faster at 0.5 on illustrated stills, mean difference about 5/255 in the mask).
+    Drafts only: a softer fill also lowers smear-check scores without removing the smudge, so normal cuts keep
+    the full-size fill that the smear check was tuned on."""
+    import cv2
+    if scale >= 1:
+        return cv2.inpaint(bgr, mask, radius, cv2.INPAINT_TELEA)
+    H, W = mask.shape
+    w, h = max(1, round(W * scale)), max(1, round(H * scale))
+    small = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
+    small_mask = cv2.dilate(cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST), np.ones((3, 3), np.uint8))
+    fill = cv2.resize(cv2.inpaint(small, small_mask, max(3, round(radius * scale)), cv2.INPAINT_TELEA), (W, H),
+                      interpolation=cv2.INTER_CUBIC)
+    return np.where(mask[..., None] > 0, fill, bgr)
+
+
+def matting_provenance(session):
+    """Which cutout models and library versions produced this scene: mattes differ across rembg versions."""
+    from importlib import metadata
+    def version(pkg):
+        try:
+            return metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            return None
+    sessions = session if isinstance(session, (list, tuple)) else [session]
+    names = [getattr(s, 'model_name', None) or type(s).__name__ for s in sessions if s is not None]
+    return {'models': names, 'rembg': version('rembg'), 'onnxruntime': version('onnxruntime')}
+
+
+def _existing_weight_path(name):
+    """The file rembg would load for `name`, found the way rembg finds it, without constructing or downloading.
+
+    rembg 2.0.91+: the session class's resolve_existing (per-model directory first, then the legacy flat
+    home). Older rembg: the flat u2net_home(). Returns None when the model or file is unknown.
+    """
+    try:
+        from rembg.sessions import sessions_class
+    except Exception:
+        return None
+    for cls in sessions_class:
+        try:
+            if cls.name() != name:
+                continue
+            fname = name + '.onnx'
+            if hasattr(cls, 'resolve_existing'):
+                return cls.resolve_existing(fname)
+            path = os.path.join(cls.u2net_home(), fname)
+            return path if os.path.exists(path) else None
+        except Exception:
+            return None
+    return None
+
+
+def layer_provenance(model):
+    """Cheap identity of what would produce new mattes, without loading a model or downloading one.
+
+    Library versions, platform, and each local weight file's digest (memoized by stat). A missing weight
+    file records None, so a later run with the file present prepares again rather than trusting old layers.
+    """
+    import platform
+    from importlib import metadata
+    from .alpha_cache import _model_digest
+
+    def version(pkg):
+        try:
+            return metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            return None
+    weights = {}
+    for name in [n.strip() for n in str(model).split(',') if n.strip()]:
+        path = _existing_weight_path(name)
+        try:
+            st = os.stat(path) if path else None
+        except OSError:
+            st = None
+        if st is None:
+            # Unresolvable (missing, unknown model or custom location): never reuse prepared layers.
+            weights[name] = 'unverified-' + os.urandom(8).hex()
+        else:
+            weights[name] = _model_digest(os.path.realpath(path),
+                                          (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return {'rembg': version('rembg'), 'onnxruntime': version('onnxruntime'), 'numpy': version('numpy'),
+            'pillow': version('pillow'), 'opencv': version('opencv-python-headless') or version('opencv-python'),
+            'system': platform.system(), 'machine': platform.machine(), 'weights': weights}
+
+
+def framing_exclusion_mask(boxes, size):
+    """Validate optional source-space rectangles for framing metadata only."""
+    W, H = size
+    if not isinstance(boxes, list):
+        raise ValueError('framing_exclude_boxes must be a list')
+    mask = np.zeros((H, W), bool)
+    for box in boxes:
+        if (not isinstance(box, (list, tuple)) or len(box) != 4
+                or any(type(v) is not int for v in box)):
+            raise ValueError('framing_exclude_boxes require integer [x, y, width, height] rectangles')
+        x, y, w, h = box
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > W or y + h > H:
+            raise ValueError('framing_exclude_boxes must be positive rectangles inside the source')
+        mask[y:y+h, x:x+w] = True
+    return mask
+
+
+def framing_extras(alphas, keep, excl, min_area=0.004):
+    """Figures any cutout model found outside the kept actors: static framing-only envelopes.
+
+    They stay in the plate and never move, but camera and caption framing keep them in view like moving
+    actors (always as figures, never as props). Regions are what remains of the union of every model's
+    foreground after removing a margin around the kept actors, opened so thin bridges do not join them."""
+    import cv2
+    if not alphas:
+        return []
+    H, W = keep.shape
+    peak = np.maximum.reduce([np.asarray(a) for a in alphas])
+    near_keep = cv2.dilate(keep.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+    def regions(mask):
+        r = (mask & ~excl & ~near_keep).astype(np.uint8)
+        r = cv2.morphologyEx(r, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        return cv2.morphologyEx(r, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)) & ~excl
+    # Hysteresis: a figure must be confidently found (alpha > 128), but its extent follows the faint matte
+    # (alpha > 32) connected to it. Matting versions differ mostly in how soft edges such as hair come out.
+    strong, soft = regions(peak > 128), regions(peak > 32)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(soft | strong, 8)
+    seeded = np.zeros(n, bool)
+    seeded[np.unique(lab[strong > 0])] = True
+    rest = (seeded[lab] & (lab > 0)).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(rest, 8)
+    extras = []
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in st[i])
+        if area < min_area * W * H:
+            continue
+        comp = (lab == i).astype(np.uint8)
+        extras.append({'bbox': [x, y, w, h], 'base': [x + w // 2, y + h], 'area': area, 'static': True,
+                       'prop': False, 'heads': find_heads(comp)})
+    return extras
+
+
+def best_alpha(src, sessions, min_area=0.004, all_alphas=None, alpha_cache_dir=None, cache_context=None):
+    """Run each cutout session and keep the alpha with the lowest cutout_score. Returns (alpha, index, scores).
+
+    If all_alphas is a list, every session's alpha is appended to it (for framing-only figures)."""
     from rembg import remove
     best, scores = None, []
     for i, sess in enumerate(sessions):
-        a = np.array(remove(src, session=sess))[:, :, 3]
+        def produce():
+            return np.array(remove(src, session=sess))[:, :, 3]
+        identity = None
+        if alpha_cache_dir is not None and cache_context is not None:
+            from .alpha_cache import model_identity, cached_alpha, call_identity
+            model = model_identity(sess)
+            adapter = call_identity(best_alpha)
+            if model is not None and adapter is not None:
+                identity = dict(cache_context, model=model, remove_call=adapter)
+        a = (cached_alpha(alpha_cache_dir, identity, produce, src.size)
+             if identity is not None else produce())
+        if all_alphas is not None:
+            all_alphas.append(a)
         scores.append(cutout_score(a, min_area))
         if best is None or scores[-1] < scores[best[1]]:
             best = (a, i)
@@ -129,19 +287,31 @@ def retained_background(overrides, size, base=None):
     return masks[0] & ~masks[1]
 
 
-def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=False, ring=21):
+def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=False, ring=21, fill_scale=FILL_SCALE, alpha_cache_dir=None,
+            png_level=None):
+    """png_level: zlib level for actor PNGs (None = Pillow's default). Lower is faster and larger; pixels are identical."""
     import cv2
     from PIL import Image
     from rembg import remove
     overrides = overrides or {}
+    if alpha_cache_dir is None:
+        alpha_cache_dir = os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or None
     if os.path.isdir(out) and os.listdir(out) and not overwrite:
         raise FileExistsError(f'{out} is not empty; pass overwrite=True (or --overwrite) to replace its contents')
     os.makedirs(out, exist_ok=True)
     src = Image.open(path).convert('RGB')
     W, H = src.size
+    framing_excl = framing_exclusion_mask(overrides.get('framing_exclude_boxes', []), (W, H))
     retained = retained_background(overrides, (W, H), os.path.dirname(os.path.abspath(path)))
-    sessions = session if isinstance(session, (list, tuple)) else [session or _session()]
-    a, chosen, scores = best_alpha(src, sessions, min_area)
+    resolved = _session() if session is None else session
+    sessions = list(resolved) if isinstance(resolved, (list, tuple)) else [resolved]
+    alphas = []
+    cache_context = None
+    if alpha_cache_dir is not None:
+        from .alpha_cache import context
+        cache_context = context(path, src, overrides, matting_provenance(resolved))
+    a, chosen, scores = best_alpha(src, sessions, min_area, all_alphas=alphas,
+                                   alpha_cache_dir=alpha_cache_dir, cache_context=cache_context)
     boxes = overrides.get('exclude_boxes', [])
     excl = np.zeros((H, W), bool)
     for x, y, w, h in boxes:
@@ -168,7 +338,7 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=F
         al = cv2.erode(cv2.GaussianBlur(al, (3, 3), 0), np.ones((3, 3), np.uint8))
         al[excl] = 0
         p = os.path.join(out, f'actor{len(actors)}.png')
-        Image.fromarray(np.dstack([rgb, al])).save(p)
+        Image.fromarray(np.dstack([rgb, al])).save(p, **({} if png_level is None else {'compress_level': png_level}))
         # Wide and short = a prop (cart, table, bench). Wide but tall is usually figures joined together
         # (a person holding a cart, a person and a cat), so it keeps its idle motion.
         actors.append({'png': p, 'bbox': [x, y, w, h], 'base': [x + w // 2, y + h], 'area': area,
@@ -190,7 +360,7 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=F
     mask[dropped & (keep == 0)] = 0
     mask[excl] = 0
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    plate = cv2.inpaint(bgr, mask, 15, cv2.INPAINT_TELEA)
+    plate = fill_plate(bgr, mask, fill_scale)
     plate[excl] = bgr[excl]         # excluded areas keep their original pixels exactly
     cv2.imwrite(os.path.join(out, 'plate.png'), plate)
     fg = float((a > 8).sum()) or 1.0
@@ -200,6 +370,8 @@ def prepare(path, out, session=None, overrides=None, min_area=0.004, overwrite=F
         'cutout_scores': scores, 'cutout_choice': chosen,
     }
     scene = {'W': W, 'H': H, 'source': os.path.abspath(path), 'actors': actors, 'risk': risk, 'alpha_stats': alpha_stats}
+    scene['framing_extra'] = framing_extras(alphas, keep, excl | framing_excl, min_area)
+    scene['matting'] = matting_provenance(sessions)
     with open(os.path.join(out, 'scene.json'), 'w') as f:
         json.dump(scene, f, indent=1)
     return scene

@@ -27,3 +27,15 @@ def test_props_do_not_move():
 def test_unknown_preset():
     with pytest.raises(ValueError):
         camera_path(100, 100, [], 'zoom-to-mars', 10)
+
+
+def test_actor_motion_amount_scales_all_idle_motion():
+    from stillstage.presets import actor_motion
+    a = {'bbox': [100, 100, 200, 400], 'base': [200, 500], 'area': 80000}
+    full = actor_motion(a, 1600, 900, 48, 24, 'panR', 1.7)
+    half = actor_motion(a, 1600, 900, 48, 24, 'panR', 1.7, amount=0.5)
+    still = actor_motion(a, 1600, 900, 48, 24, 'panR', 1.7, amount=0.0)
+    for (r1, sx1, sy1, d1), (r2, sx2, sy2, d2) in zip(full, half):
+        assert abs(r2 - 0.5 * r1) < 1e-9 and abs(d2 - 0.5 * d1) < 1e-9
+        assert abs(sy2 - 1) <= abs(sy1 - 1) + 1e-12
+    assert all(s == (0.0, 1.0, 1.0, 0.0) or (abs(s[0]) < 1e-12 and abs(s[3]) < 1e-12) for s in still)

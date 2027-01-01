@@ -69,8 +69,8 @@ def plan_csv(csv_path, output_path, fps=24, *, overwrite=False, music=None, snap
                     if not _NAME.fullmatch(name) or name.casefold() in names:
                         raise ValueError('name must be unique (case-insensitive), using letters, digits, underscores or hyphens')
                     names.add(name.casefold())
-                    preset = row.get('preset', '').strip() or 'push'
-                    if preset not in PRESETS:
+                    preset = row.get('preset', '').strip() or None   # empty: chosen from the picture at render
+                    if preset is not None and preset not in PRESETS:
                         raise ValueError(f'unknown preset {preset!r}; choose from {sorted(PRESETS)}')
                     image = row['image'].strip()
                     image_path = (source.parent / image).resolve()
@@ -78,9 +78,11 @@ def plan_csv(csv_path, output_path, fps=24, *, overwrite=False, music=None, snap
                         raise ValueError(f'image file does not exist: {image!r}')
                     if image_path == output or (output.exists() and output.samefile(image_path)):
                         raise ValueError('output must not replace an input image')
-                    spec['shots'].append({'name': name, 'kind': 'still',
-                                          'src': os.path.relpath(image_path, output.parent),
-                                          'frames': frames, 'preset': preset})
+                    shot = {'name': name, 'kind': 'still', 'src': os.path.relpath(image_path, output.parent),
+                            'frames': frames}
+                    if preset is not None:
+                        shot['preset'] = preset
+                    spec['shots'].append(shot)
                     caption = row.get('caption', '')
                     if caption.strip():
                         spec['captions'].append({'text': caption, 'start': cursor, 'end': cursor + frames})
@@ -109,4 +111,63 @@ def plan_csv(csv_path, output_path, fps=24, *, overwrite=False, music=None, snap
     with output.open('w' if overwrite else 'x', encoding='utf-8', newline='\n') as stream:
         json.dump(spec, stream, ensure_ascii=False, indent=2)
         stream.write('\n')
+    return spec
+
+
+IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp'}
+
+
+def plan_dir(directory, output_path, fps=24, *, seconds=4.0, total=None, overwrite=False, music=None,
+             snap_frames=3):
+    """Shot list from a folder of stills, in name order: each still gets `seconds`, or `total` seconds are
+    split evenly (exact frames; earlier shots take the remainder). Camera moves are left to the picture.
+    With music and no total, the WAV's length is split. Other files are ignored."""
+    import csv as _csv
+    import tempfile
+    import wave
+    folder = Path(directory).resolve()
+    images = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+                     and not p.name.startswith('.')), key=lambda p: p.name.casefold())
+    if not images:
+        raise ValueError(f'no still images ({", ".join(sorted(IMAGE_SUFFIXES))}) in {folder}')
+    if total is None and music is not None:
+        with wave.open(str(music)) as w:
+            total = w.getnframes() / w.getframerate()
+    if total is not None:
+        whole = int(round(float(total) * fps))
+        if whole < len(images):
+            raise ValueError('total is shorter than one frame per still')
+        base, extra = divmod(whole, len(images))
+        frames = [base + (1 if i < extra else 0) for i in range(len(images))]
+    else:
+        if not float(seconds) > 0:
+            raise ValueError('seconds must be positive')
+        frames = [max(1, int(round(float(seconds) * fps)))] * len(images)
+    final = Path(output_path).resolve()
+    if final.exists() and not overwrite:
+        raise FileExistsError(f'output already exists: {final}; use --overwrite to replace it')
+    with tempfile.TemporaryDirectory() as tmp:
+        table = Path(tmp) / 'folder-plan.csv'
+        with table.open('w', encoding='utf-8', newline='') as f:
+            writer = _csv.writer(f)
+            writer.writerow(['image', 'frames', 'name'])
+            for path, n in zip(images, frames):
+                writer.writerow([str(path), n, ''])
+        staged = Path(tmp) / 'shots.json'   # written whole, then moved into place: never half a plan
+        spec = plan_csv(table, staged, fps, music=music, snap_frames=snap_frames)
+        if music is not None:   # the song is the soundtrack too
+            spec['audio'] = os.path.relpath(Path(music).resolve(), final.parent)
+        for shot in spec['shots']:
+            shot['src'] = os.path.relpath((staged.parent / shot['src']).resolve(), final.parent)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        fd, partial = tempfile.mkstemp(prefix='.shots-', suffix='.json', dir=final.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
+                json.dump(spec, stream, ensure_ascii=False, indent=2)
+                stream.write('\n')
+            os.replace(partial, final)   # same folder: the plan appears whole or not at all
+        except BaseException:
+            if os.path.exists(partial):
+                os.unlink(partial)
+            raise
     return spec

@@ -5,14 +5,15 @@ from .util import count_frames
 
 
 def dark_edge_frames(path, res=1080, strip=12, threshold=25):
-    """Frames whose top or bottom strip is near black: the camera showed past the picture edge."""
+    """Frames whose top or bottom strip is near black: the camera showed past the picture edge.
+    One decode: both strips are averaged to one gray pixel each and read as (top, bottom) pairs."""
     RW = res * 16 // 9
-    out = {}
-    for name, y in (('dark_top_frames', 0), ('dark_bottom_frames', res - strip)):
-        raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-vf', f'crop={RW}:{strip}:0:{y},scale=1:1', '-f', 'rawvideo',
-                              '-pix_fmt', 'gray', '-'], capture_output=True).stdout
-        out[name] = int(sum(1 for b in raw if b < threshold))
-    return out
+    graph = (f'[0:v]split[a][b];[a]crop={RW}:{strip}:0:0,scale=1:1[t];'
+             f'[b]crop={RW}:{strip}:0:{res - strip},scale=1:1[u];[t][u]vstack')
+    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-filter_complex', graph, '-f', 'rawvideo',
+                          '-pix_fmt', 'gray', '-'], capture_output=True).stdout
+    return {'dark_top_frames': int(sum(1 for b in raw[0::2] if b < threshold)),
+            'dark_bottom_frames': int(sum(1 for b in raw[1::2] if b < threshold))}
 
 
 def clock(path, expected):
@@ -25,6 +26,28 @@ def _frame(path, n):
     r = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-vf', f'select=eq(n\\,{n})', '-frames:v', '1', '-f', 'image2pipe',
                         '-vcodec', 'png', '-'], capture_output=True).stdout
     return cv2.imdecode(np.frombuffer(r, np.uint8), cv2.IMREAD_COLOR) if r else None
+
+
+def _frames(path, ns):
+    """Decode several frames (BGR) in one ffmpeg pass; returns {n: frame or None}."""
+    ns = sorted(set(int(n) for n in ns))
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+                            '-of', 'csv=p=0', path], capture_output=True, text=True).stdout.strip().split(',')
+    try:
+        w, h = int(probe[0]), int(probe[1])
+    except (ValueError, IndexError):
+        return {n: _frame(path, n) for n in ns}
+    expr = '+'.join(f'eq(n\\,{n})' for n in ns)
+    # -frames:v stops decoding after the last wanted frame instead of reading the clip to its end.
+    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-vf', f'select={expr}', '-fps_mode', 'passthrough',
+                          '-frames:v', str(len(ns)), '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
+                         capture_output=True).stdout
+    size = w * h * 3
+    got = [np.frombuffer(raw[k * size:(k + 1) * size], np.uint8).reshape(h, w, 3).copy()
+           for k in range(len(raw) // size)]
+    if len(got) != len(ns):
+        return {n: _frame(path, n) for n in ns}   # fall back to one decode per frame
+    return dict(zip(ns, got))
 
 
 def _blocks(a, B):
@@ -68,15 +91,13 @@ def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
     """Score every still shot; write marked JPGs for flagged ones. Returns the report dict."""
     import cv2
     os.makedirs(out_dir, exist_ok=True)
-    rows = []
-    for i, (s, c) in enumerate(zip(shots, clips)):
-        if s.get('kind', 'still') != 'still' or not c:
-            continue
+    def one(i, s, c):
         qa_started = time.perf_counter()
         src = cv2.imread(s['src'])
         worst = (0.0, None, None, None)
+        grabbed = _frames(c, [int(s['frames'] * q) for q in samples])
         for q in samples:
-            f = _frame(c, int(s['frames'] * q))
+            f = grabbed.get(int(s['frames'] * q))
             if f is None:
                 continue
             pct, bad = smear_score(src, f)
@@ -90,8 +111,63 @@ def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
             row['image'] = os.path.join(out_dir, f'{i:03d}-{s["name"]}.jpg')
             cv2.imwrite(row['image'], cv2.resize(f, (960, 540)))
         row['qa_s'] = time.perf_counter() - qa_started
-        rows.append(row)
+        return row
+
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = [(i, s, c) for i, (s, c) in enumerate(zip(shots, clips)) if s.get('kind', 'still') == 'still' and c]
+    with ThreadPoolExecutor(max(1, min(4, len(jobs)))) as ex:
+        rows = list(ex.map(lambda job: one(*job), jobs))   # order preserved
     rep = {'threshold_pct': threshold, 'flagged': [r['shot'] for r in rows if r['flag']], 'shots': rows}
     with open(os.path.join(out_dir, 'smear-report.json'), 'w') as fh:
         json.dump(rep, fh, indent=1)
     return rep
+
+
+SHOW_THROUGH_PCT = 1.0   # policy threshold, set on illustrated stills; not a calibrated probability
+REVEALED_PCT = 1.0       # above this, idle motion is damped (MOTION_SCALES) until the revealed fill is smaller
+MOTION_SCALES = (0.6, 0.35)
+
+
+def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_patch=4, want_mask=False):
+    """Where the filled plate would be seen, checked before any encode. Returns a dict:
+
+    through_pct: percent of the frame where fill shows THROUGH a covering (translucent) figure. Used as an
+        automatic camera-only gate.
+    revealed_pct: percent where fill is revealed beside a moved figure. Motion always reveals some fill and
+        good fill looks fine, so this only ranks shots for review; it never decides a fallback.
+    frame: the frame index with the larger through_pct (or revealed_pct when none shows through).
+    mask: with want_mask, a boolean output-resolution array of the seen fill at that frame.
+
+    The rest frame and the frame of largest actor displacement are each drawn twice, over the filled plate
+    and over the untouched source; patches where the two differ are fill the viewer sees. Thin edge halos
+    are removed by a `solid`-pixel erosion and only patches of >= min_patch blocks count."""
+    import cv2
+    from . import fast2d
+    result = {'through_pct': 0.0, 'revealed_pct': 0.0, 'frame': None}
+    if not plan.get('actors') or not plan.get('motion'):
+        return result
+    n = len(plan['camera'])
+    disp = [max(abs(m[f][0]) * 3 + abs(m[f][3]) + (abs(m[f][1] - 1) + abs(m[f][2] - 1)) * 300
+                for m in plan['motion']) for f in range(n)]
+
+    def patch_pct(mask):
+        mask = cv2.erode(mask.astype(np.uint8), np.ones((solid, solid), np.uint8))
+        bad = (_blocks(mask, B).mean(axis=(1, 3)) > block_fill).astype(np.uint8)
+        k, lab, st, _ = cv2.connectedComponentsWithStats(bad, connectivity=8)
+        return round(float(100 * np.isin(lab, [j for j in range(1, k) if st[j, 4] >= min_patch]).mean()), 2)
+
+    best_key = (-1.0, -1.0)
+    for f in sorted({0, int(np.argmax(disp))}):
+        one = dict(plan, camera=[plan['camera'][f]], motion=[[m[f]] for m in plan['motion']])
+        a = next(fast2d.frames(one)).astype(np.float32)
+        b = next(fast2d.frames(dict(one, plate=source))).astype(np.float32)
+        differs = np.abs(a - b).mean(axis=2) > diff
+        covered = fast2d.coverage(one, 0) > 0.02
+        through, revealed = patch_pct(differs & covered), patch_pct(differs & ~covered)
+        result['through_pct'] = max(result['through_pct'], through)
+        result['revealed_pct'] = max(result['revealed_pct'], revealed)
+        if (through, revealed) > best_key:
+            best_key, result['frame'] = (through, revealed), f
+            if want_mask:
+                result['mask'] = cv2.erode(differs.astype(np.uint8), np.ones((solid, solid), np.uint8)) > 0
+    return result

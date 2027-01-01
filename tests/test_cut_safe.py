@@ -61,9 +61,13 @@ def harness(tmp_path, monkeypatch):
         finished.append({'raw': raw, 'total': total, 'captions': captions})
         return out
 
-    def join(parts, out, *a):
+    def join(parts, out, *a, **kw):
         joined.append(list(parts))
         return out
+
+    def finish_command(video_input, out, total, captions, *a, **kw):   # normal cuts are single-encode
+        finished.append({'raw': None, 'total': total, 'captions': captions})
+        return ['ffmpeg']
 
     def clock(path, expected):
         clocks.append(expected)
@@ -74,6 +78,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(cut_module.qa, 'dark_edge_frames', lambda *a: {'dark_edge_ok': True})
     monkeypatch.setattr(cut_module.assemble, 'join_exact', join)
     monkeypatch.setattr(cut_module.assemble, 'finish', finish)
+    monkeypatch.setattr(cut_module.assemble, 'finish_command', finish_command)
     monkeypatch.setattr(cut_module.assemble, 'title_card', lambda *a: 'title.mp4')
 
     def run(shots=None, captions=None, **options):

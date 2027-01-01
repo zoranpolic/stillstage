@@ -70,7 +70,14 @@ def _transition_frame(previous, incoming, kind, index, duration, width, height):
     return np.rint(mixed).clip(0, 255).astype(np.uint8).tobytes()
 
 
-def join_exact(parts, out, fps=24, res=1080, transitions=None):
+# x264 settings. raw.mp4 is an intermediate that finish() re-encodes, so it is written with the fastest
+# preset at near-transparent quality; the finished film uses veryfast at a lower CRF, which on an observed
+# 33.5 s illustrated cut matched the old two-pass medium/crf18 chain within 0.3 dB PSNR in under half the time.
+JOIN_X264 = ['-preset', 'ultrafast', '-crf', '12']
+FINISH_X264 = ['-preset', 'veryfast', '-crf', '14']
+
+
+def join_exact(parts, out, fps=24, res=1080, transitions=None, encode_preset=None, encoder_cmd=None, max_frames=None):
     """Join without shortening: transitions replace the incoming shot's first N frames.
 
     Dissolves start at the preceding final frame and end at incoming frame N-1.
@@ -89,11 +96,14 @@ def join_exact(parts, out, fps=24, res=1080, transitions=None):
         normalized = validate_transitions(transitions, counts)
     RW, RH = res * 16 // 9, res
     fsz = RW * RH * 3 // 2
-    enc = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{RW}x{RH}', '-r', str(fps),
-                            '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', out], stdin=subprocess.PIPE)
-    previous = None
+    # encoder_cmd: a whole ffmpeg command reading yuv420p frames on stdin (drafts pipe straight into finish).
+    enc = subprocess.Popen(encoder_cmd or ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{RW}x{RH}', '-r', str(fps),
+                            '-i', '-', '-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '12'] if encode_preset else JOIN_X264), '-pix_fmt', 'yuv420p', out], stdin=subprocess.PIPE)
+    previous, written, done = None, 0, False
     try:
         for p, (kind, duration) in zip(parts, normalized):
+            if max_frames is not None and written >= max_frames:
+                break
             dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', p, '-vf', f'scale={RW}:{RH}', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
                                    stdout=subprocess.PIPE)
             anchor, index = previous, 0
@@ -107,7 +117,11 @@ def join_exact(parts, out, fps=24, res=1080, transitions=None):
                     if index < duration:
                         buf = _transition_frame(anchor, buf, kind, index, duration, RW, RH)
                     enc.stdin.write(buf)
-                    previous, index = buf, index + 1
+                    previous, index, written = buf, index + 1, written + 1
+                    if max_frames is not None and written >= max_frames:
+                        break
+                if max_frames is not None and written >= max_frames:
+                    continue   # trimmed: the decoder is stopped in finally
                 if dec.wait() != 0:
                     raise RuntimeError('decoder failed')
             finally:
@@ -118,12 +132,18 @@ def join_exact(parts, out, fps=24, res=1080, transitions=None):
         enc.stdin.close()
         if enc.wait() != 0:
             raise RuntimeError('encoder failed')
+        done = True
     finally:
+        if not done and enc.poll() is None:
+            enc.kill()   # before closing stdin, so a failed join never finishes a short but playable file
         if not enc.stdin.closed:
-            enc.stdin.close()
+            try:
+                enc.stdin.close()
+            except BrokenPipeError:
+                pass
         if enc.poll() is None:
             enc.kill()
-            enc.wait()
+        enc.wait()
     return out
 
 
@@ -167,6 +187,38 @@ def caption_geometry(text, res=1080, font_path=None, position='top'):
             'body': body, 'font': f}
 
 
+def gutter_geometry(captions, res=1080, font_path=None):
+    """One constant whole-picture transform, reserved for the tallest cue panel.
+
+    Rectangles use half-open bounds. Text ink bounds include Pillow glyph bearings;
+    the opaque panel, including its outline, stays entirely below the picture.
+    """
+    width = res * 16 // 9
+    geometries = [caption_geometry(c['text'], res, font_path, 'bottom') for c in captions]
+    if not geometries:
+        return {'layout': 'gutter', 'picture': [0, 0, width, res],
+                'band': None, 'scale': 1., 'ink_bounds': []}
+    if any(getattr(g['font'], 'size', res // 15) < max(1, res // 30) for g in geometries):
+        raise ValueError('caption gutter text is too long for readable type')
+    band_top = min(g['panel'][1] for g in geometries)
+    gap = max(2, res // 100)
+    # Even multiples of 16:9 preserve aspect exactly and suit yuv420p.
+    unit = min(width // 16, (band_top - gap) // 9)
+    unit -= unit % 2
+    pw, ph = 16 * unit, 9 * unit
+    if unit < 2 or ph < res / 2:
+        raise ValueError('caption gutter must retain at least half the picture height; split long cues')
+    # yuv420p pad offsets are chroma-aligned: report exactly those even offsets.
+    x = ((width - pw) // 2) // 2 * 2
+    y = ((band_top - gap - ph) // 2) // 2 * 2
+    draw = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
+    ink = [list(draw.multiline_textbbox(g['origin'], g['body'], font=g['font'], spacing=10))
+           for g in geometries]
+    return {'layout': 'gutter', 'picture': [x, y, x + pw, y + ph],
+            'band': [0, band_top, width, res], 'scale': pw / width,
+            'ink_bounds': ink, 'gap': gap}
+
+
 def caption_png(text, path, res=1080, font_path=None, position='top'):
     RW, RH = res * 16 // 9, res
     im = Image.new('RGBA', (RW, RH), (0, 0, 0, 0))
@@ -178,13 +230,39 @@ def caption_png(text, path, res=1080, font_path=None, position='top'):
     return path
 
 
-def finish(raw, out, total, captions, workdir, fps=24, res=1080, audio=None, font_path=None):
+def finish(raw, out, total, captions, workdir, fps=24, res=1080, audio=None, font_path=None, encode_preset=None, caption_layout='overlay',
+           gutter_windows=()):
     """Overlay caption panels in their frame windows and add audio padded or trimmed to the film length."""
+    cmd = finish_command(['-i', raw], out, total, captions, workdir, fps, res, audio, font_path, encode_preset,
+                         caption_layout, gutter_windows)
+    subprocess.run(cmd, check=True)
+    return out
+
+
+def finish_command(video_input, out, total, captions, workdir, fps=24, res=1080, audio=None, font_path=None,
+                   encode_preset=None, caption_layout='overlay', gutter_windows=()):
+    """The ffmpeg command for finish(); video_input is its first input's arguments (a file, or raw frames on stdin)."""
+    if caption_layout not in ('overlay', 'gutter'):
+        raise ValueError('caption_layout must be overlay or gutter')
     caps = [c for c in captions if c['start'] < total]
-    inputs, filt, last = ['-i', raw], [], '0:v'
+    inputs, filt, last = list(video_input), [], '0:v'
     os.makedirs(workdir, exist_ok=True)
+    if caption_layout == 'gutter' and caps:
+        geometry = gutter_geometry(caps, res, font_path)
+        x, y, right, bottom = geometry['picture']
+        filt.append(f'[0:v]scale={right-x}:{bottom-y},pad={res*16//9}:{res}:{x}:{y}:color=0xfaf4e4[gutter]')
+        last = 'gutter'
+    elif gutter_windows and caps:
+        # Per-cue gutter: the whole-picture gutter only in the listed frame windows (whole shots).
+        geometry = gutter_geometry([c for c in caps if c.get('gutter') is True], res, font_path)
+        x, y, right, bottom = geometry['picture']
+        on = '+'.join(f'between(n,{a},{min(b, total) - 1})' for a, b in gutter_windows)
+        filt.append('[0:v]split[full][small]')
+        filt.append(f'[small]scale={right-x}:{bottom-y},pad={res*16//9}:{res}:{x}:{y}:color=0xfaf4e4[gut]')
+        filt.append(f"[full][gut]overlay=0:0:enable='{on}'[mixed]")
+        last = 'mixed'
     for k, c in enumerate(caps):
-        p = caption_png(c['text'], os.path.join(workdir, f'cap{k:03d}.png'), res, font_path, position=c.get('caption_pos', 'top'))
+        p = caption_png(c['text'], os.path.join(workdir, f'cap{k:03d}.png'), res, font_path, position='bottom' if caption_layout == 'gutter' or c.get('gutter') is True else c.get('caption_pos', 'top'))
         inputs += ['-i', p]
         filt.append(f"[{last}][{k + 1}:v]overlay=0:0:enable='between(n,{c['start']},{min(c['end'], total) - 1})'[v{k}]")
         last = f'v{k}'
@@ -192,6 +270,5 @@ def finish(raw, out, total, captions, workdir, fps=24, res=1080, audio=None, fon
     cmd += ['-filter_complex', ';'.join(filt), '-map', f'[{last}]'] if filt else ['-map', '0:v']
     if audio:
         cmd += ['-map', f'{len(caps) + 1}:a', '-af', 'apad', '-t', f'{total / fps:.6f}', '-c:a', 'aac', '-b:a', '256k']
-    cmd += ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', out]
-    subprocess.run(cmd, check=True)
-    return out
+    cmd += ['-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '14'] if encode_preset else FINISH_X264), '-pix_fmt', 'yuv420p', out]
+    return cmd

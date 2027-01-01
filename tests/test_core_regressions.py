@@ -127,3 +127,44 @@ def test_wide_tall_group_is_not_a_prop(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, 'rembg', types.SimpleNamespace(remove=remove, new_session=lambda *_, **__: None))
     sc = prep.prepare(str(src), str(tmp_path / 'o'))
     assert sc['actors'][0]['prop'] is False and sc['actors'][0]['heads']
+
+
+def test_framing_extras_keep_background_figures_in_view():
+    import numpy as np
+    from stillstage import prep
+    H, W = 200, 400
+    keep = np.zeros((H, W), np.uint8); keep[80:190, 40:160] = 1          # the kept, moving figure
+    a1 = np.zeros((H, W), np.uint8); a1[80:190, 40:160] = 255            # model 1 sees only it
+    a2 = a1.copy(); a2[10:120, 330:380] = 255; a2[150:156, 160:330] = 255  # model 2 also sees a far figure, thinly bridged
+    extras = prep.framing_extras([a1, a2], keep, np.zeros((H, W), bool), min_area=0.01)
+    assert len(extras) == 1
+    x, y, w, h = extras[0]['bbox']
+    assert 325 <= x <= 335 and y <= 12 and x + w >= 375 and extras[0]['prop'] is False
+    assert prep.framing_extras([a1], keep, np.zeros((H, W), bool), min_area=0.01) == []
+
+
+def test_plan_frames_static_extras_without_moving_them():
+    from stillstage import motion
+    scene = {'W': 1600, 'H': 900, 'actors': [],
+             'framing_extra': [{'bbox': [1450, 20, 140, 400], 'base': [1520, 420], 'prop': False,
+                                'heads': [[1470, 20, 100, 90]]}]}
+    plan = motion.build_plan(scene, '/tmp', 48, '/tmp/x.mp4', 'pushR')
+    assert plan['actors'] == [] and plan['framing_motion'] == [[(0, 1, 1, 0)] * 48]
+    assert plan['framing']['complete'] and plan['framing']['heads']['complete']
+    cx, cy, s = plan['camera'][-1]
+    assert cx + s * 1600 / 2 >= 1590      # right-edge figure stays in frame despite the push
+
+
+def test_framing_extras_follow_faint_matte_connected_to_a_confident_figure():
+    import numpy as np
+    from stillstage.prep import framing_extras
+    H, W = 300, 400
+    a = np.zeros((H, W), np.uint8)
+    a[120:280, 250:330] = 220            # confident body
+    a[60:120, 260:320] = 70              # faint hair above it (soft edge in newer matting)
+    a[20:60, 20:100] = 70                # faint blob with no confident part: not a figure
+    keep = np.zeros((H, W), bool); keep[150:280, 20:120] = True
+    extras = framing_extras([a], keep, np.zeros((H, W), bool), min_area=0.004)
+    assert len(extras) == 1
+    x, y, w, h = extras[0]['bbox']
+    assert y <= 62 and y + h >= 278

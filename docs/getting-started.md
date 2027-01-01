@@ -4,7 +4,9 @@ Commands below run from the repository root. [Documentation index](../README.md#
 
 ## Install
 
-Requirements: Python 3.10+, [Blender](https://www.blender.org/download/) and `ffmpeg` on your PATH. Tested with Blender 5.2.3 on macOS; other recent versions should work but are untested.
+Requirements: Python 3.10+ and `ffmpeg` on your PATH. Still shots render with the built-in 2D compositor
+(`--renderer fast2d`, the default). [Blender](https://www.blender.org/download/) is needed only for rig shots and
+`--renderer blender`; tested with Blender 5.2.3 on macOS, other recent versions should work but are untested.
 
 ```bash
 pip install "stillstage[all] @ git+https://github.com/zoranpolic/stillstage"
@@ -111,3 +113,22 @@ smear flags. A passing report covers those checks, not artistic or anatomical qu
   [shot-list overrides](shot-list.md#the-shot-list). Automatic segmentation is imperfect; a technical pass is
   not a substitute for viewing the draft.
 
+
+## Watch a preview
+
+`stillstage watch shots.json` polls input content once a second and builds a 540p
+preview after one second without a change. `--out previews/`, `--res 360`,
+`--poll 2`, `--debounce 2` and an explicit `--backend package.module:factory`
+are optional; the default backend is local. Builds run serially, in fresh uniquely named
+output directories (no previous preview is overwritten). Spec, referenced source,
+mask and JSON dependency content changes trigger builds, including same-size edits.
+Inputs must be outside the preview output directory. Output files are not watched.
+
+Missing or malformed inputs are reported and watched for recovery. A failed build
+is retried only after input content changes. Press Ctrl-C to stop; no daemon is
+installed. Source hashing reads input bytes each poll, so large clips can cost I/O.
+Keep the input files stable during a build. Inputs are checked again after a successful
+build; a changed or unreadable dependency marks that revision STALE, with another preview
+after valid inputs settle. Both the spec and its dependencies must stay outside the output tree.
+This creates drafts only and grants no publication or creative approval. The usual
+model-download and first-render requirements still apply.
