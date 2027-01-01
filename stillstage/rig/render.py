@@ -100,22 +100,10 @@ def validate_placement(data, base):
     return result
 
 
-def stage_job(manifest, poses, placement, jobdir, *, samples=16):
-    """Create a new portable directory; never overwrite an existing job."""
-    if type(samples) is not int or samples not in [1, 4, 8, 16, 32, 64]:
-        raise ValueError('unsupported samples')
-    manifest = Path(manifest).expanduser().resolve()
-    poses = Path(poses).expanduser().resolve()
-    placement = Path(placement).expanduser().resolve()
-    job = Path(jobdir).expanduser().resolve()
-    if job.exists():
-        raise ValueError('Refusing to overwrite an existing job directory')
-    raw = json.loads(placement.read_text())
-    place = validate_placement(raw, placement.parent)
-    track = validate_track(json.loads(poses.read_text()), place['seconds'])
-    rig = load_rig(manifest)
-    gestures = None
-    if 'gestures' in raw:
+def _scene_inputs(rig, raw, place, track, *, gesture_tracks=None):
+    """Read-only scene checks shared by staging and full shot preflight."""
+    gestures = gesture_tracks
+    if 'gestures' in raw and gestures is None:
         gestures = compile_gestures(raw['gestures'], rig.data['nodes'],
                                     {p['node'] for p in rig.data['parts']}, track['frames'])
     for pose, blink in set(zip(track['poses'], track['blink'])):
@@ -155,6 +143,29 @@ def stage_job(manifest, poses, placement, jobdir, *, samples=16):
         color = [finite(v, 'background_color') for v in c]
         if any(not 0 <= v <= 1 for v in color):
             raise ValueError('background_color must be0..1')
+    return {'rig': rig, 'placement': place, 'track': track,
+            'gesture_tracks': gestures, 'background_color': color,
+            'plate_size': [W, H], 'plate_rect': rect, 'idle': idle}
+
+
+def stage_job(manifest, poses, placement, jobdir, *, samples=16):
+    """Create a new portable directory; never overwrite an existing job."""
+    if type(samples) is not int or samples not in [1, 4, 8, 16, 32, 64]:
+        raise ValueError('unsupported samples')
+    manifest = Path(manifest).expanduser().resolve()
+    poses = Path(poses).expanduser().resolve()
+    placement = Path(placement).expanduser().resolve()
+    job = Path(jobdir).expanduser().resolve()
+    if job.exists():
+        raise ValueError('Refusing to overwrite an existing job directory')
+    raw = json.loads(placement.read_text())
+    place = validate_placement(raw, placement.parent)
+    track = validate_track(json.loads(poses.read_text()), place['seconds'])
+    rig = load_rig(manifest)
+    scene = _scene_inputs(rig, raw, place, track)
+    gestures, color, rect, idle = (scene[k] for k in
+                                  ('gesture_tracks', 'background_color', 'plate_rect', 'idle'))
+    W, H = scene['plate_size']
     job.mkdir(parents=True)
     inp = job / 'inputs'
     inp.mkdir()
@@ -283,18 +294,8 @@ def render(manifest, poses, placement, outdir, *, blender='blender', samples=16)
     return output
 
 
-def render_shot(shot, out, fps=24, res=1080):
-    (
-        'Render one ``kind=rig`` cut shot to an exact silent clip.\n'
-        '\n'
-        ' ``poses_offset`` is a zero-based integer FRAME offset into the pose and blink\n'
-        ' tracks. No padding or time stretch is performed. Placement can be an object\n'
-        ' or JSON path. Direct callers resolve other relative paths from their working\n'
-        ' directory; shot-list callers should use ``cut.load_spec`` first.\n'
-        ' '
-    )
-    from .. import util
-
+def _shot_inputs(shot, fps=24, res=1080):
+    """The existing render_shot input checks; no target, staging or tool lookup."""
     if not isinstance(shot, dict):
         raise ValueError('shot must be an object')
     if shot.get('kind', 'rig') != 'rig':
@@ -360,12 +361,54 @@ def render_shot(shot, out, fps=24, res=1080):
         if 'gestures' in place:
             raise ValueError('Specify gestures in shot or placement, not both')
         place['gestures'] = shot['gestures']
+    gestures = None
     if 'gestures' in place:
-        compile_gestures(place['gestures'], rig.data['nodes'],
+        gestures = compile_gestures(place['gestures'], rig.data['nodes'],
                          {p['node'] for p in rig.data['parts']}, n)
     samples = shot.get('samples', 16)
     if type(samples) is not int or samples not in [1, 4, 8, 16, 32, 64]:
         raise ValueError('Unsupported samples')
+    return {'manifest': manifest, 'selected': selected, 'full': full,
+            'raw_placement': place, 'rig': rig, 'gesture_tracks': gestures,
+            'frames': n, 'poses_offset': offset, 'samples': samples,
+            'resolution_height': res}
+
+
+def preflight_shot(shot, fps=24, res=1080):
+    """Validate all rig-shot and staging source inputs without writes or Blender.
+
+    Manifest assets, placement bases, the selected track window,
+    gestures, plate decoding, idle and background checks are the existing ones.
+    Returns normalized inputs for a future preview; no composition occurs here.
+    Output/workspace existence policies remain the render/stage callers' concern.
+    """
+    inputs = _shot_inputs(shot, fps, res)
+    place = validate_placement(inputs['raw_placement'], Path.cwd())
+    track = validate_track(inputs['selected'], inputs['frames'] / 24)
+    result = _scene_inputs(inputs['rig'], inputs['raw_placement'], place, track,
+                           gesture_tracks=inputs['gesture_tracks'])
+    result.update({key: inputs[key] for key in
+                   ('manifest', 'raw_placement', 'frames', 'poses_offset', 'samples', 'resolution_height')})
+    result['source_pose_frames'] = inputs['full']['frames']
+    return result
+
+
+def render_shot(shot, out, fps=24, res=1080):
+    (
+        'Render one ``kind=rig`` cut shot to an exact silent clip.\n'
+        '\n'
+        ' ``poses_offset`` is a zero-based integer FRAME offset into the pose and blink\n'
+        ' tracks. No padding or time stretch is performed. Placement can be an object\n'
+        ' or JSON path. Direct callers resolve other relative paths from their working\n'
+        ' directory; shot-list callers should use ``cut.load_spec`` first.\n'
+        ' '
+    )
+    from .. import util
+
+    inputs = _shot_inputs(shot, fps, res)
+    manifest, selected, full, place = (inputs[k] for k in
+                                      ('manifest', 'selected', 'full', 'raw_placement'))
+    n, offset, samples = (inputs[k] for k in ('frames', 'poses_offset', 'samples'))
     target = Path(out).expanduser().resolve()
     work = target.with_name(target.name + '.rig-work')
     if target.exists() or work.exists():

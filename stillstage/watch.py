@@ -9,7 +9,7 @@ from .cut import load_spec, validate
 from .rig.loader import SCHEMA as RIG_SCHEMA
 
 
-PATH_KEYS = {'src', 'after_still', 'poses', 'manifest', 'audio',
+PATH_KEYS = {'src', 'after_still', 'poses', 'manifest', 'audio', 'clean_patch',
              'retain_background_mask', 'protect_foreground_mask', 'plate', 'png'}
 
 
@@ -113,7 +113,7 @@ def _require_mode(result, expected):
         raise ValueError(f'preview mode mismatch: expected {expected}')
 
 
-def incremental_builder(work, *, storyboard=False, expected_mode=None):
+def incremental_builder(work, *, storyboard=False, expected_mode=None, camera_hints=False):
     """Build every revision in one working output with the changed-shots path, then copy the result into the
     revision's own directory. Unchanged shots are reused, so a small edit re-cuts quickly; each revision
     directory holds its own movie, report and the review images this build produced, and the revision's
@@ -125,7 +125,8 @@ def incremental_builder(work, *, storyboard=False, expected_mode=None):
         local = backend == 'local'
         font_options = {'font_path': font_path} if font_path is not None else {}
         if storyboard:
-            report = cut(spec, str(work), storyboard=True, **font_options)
+            hint_options = {'camera_hints': True} if camera_hints else {}
+            report = cut(spec, str(work), storyboard=True, **font_options, **hint_options)
         else:
             report = cut(spec, str(work), backend=backend, res=res, changed=local, draft=local and res == 540, **font_options)
         if storyboard or expected_mode is not None:
@@ -153,7 +154,7 @@ def incremental_builder(work, *, storyboard=False, expected_mode=None):
 
 def watch(spec_path, output=None, *, res=540, backend='local', poll=1., debounce=1.,
           builder=None, clock=time.monotonic, sleep=time.sleep, report=print, max_polls=None,
-          storyboard=False, storyboard_builder=None, font_path=None):
+          storyboard=False, storyboard_builder=None, font_path=None, camera_hints=False):
     """Build immutable separate revisions after stable input; Ctrl-C stops cleanly.
 
     A failed build is retried only after an input change. Invalid/missing inputs
@@ -166,6 +167,8 @@ def watch(spec_path, output=None, *, res=540, backend='local', poll=1., debounce
     """
     if type(storyboard) is not bool:
         raise ValueError('storyboard must be a boolean')
+    if camera_hints and not storyboard:
+        raise ValueError('camera_hints requires storyboard=True')
     if storyboard_builder is not None and not storyboard:
         raise ValueError('storyboard_builder requires storyboard=True')
     if not 0 < poll < 60 or not 0 <= debounce < 60:
@@ -183,7 +186,8 @@ def watch(spec_path, output=None, *, res=540, backend='local', poll=1., debounce
         else:
             builder = incremental_builder(output / 'work')
     if storyboard and storyboard_builder is None:
-        storyboard_builder = incremental_builder(output / 'work-storyboard', storyboard=True)
+        storyboard_builder = incremental_builder(output / 'work-storyboard', storyboard=True,
+                                                 **({'camera_hints': True} if camera_hints else {}))
     pending = attempted = None
     changed = 0
     error = None

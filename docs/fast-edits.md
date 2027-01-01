@@ -15,8 +15,25 @@ itself, held for exactly its shot's frames, with captions in a band below the pi
 shots in the right order, for the right length, with the right words?" in seconds: the test film's
 storyboard took about 13 s from nothing. It does not animate the actors in stills (imported footage plays as
 normal), says nothing about final framing, and is never release-quality. It goes to `out/storyboard/`, so a later draft or full cut of the same folder
-still starts from the same plan. Rig and talking shots are not supported in a storyboard and are refused
-before anything is written.
+still starts from the same plan. Talking shots appear as static images of their still, with no mouth
+motion; their pose track must still validate. Supported flat RGBA rig shots appear as a static REST composite, with no mouth, blink, idle,
+gesture or camera performance. Their complete rig/track/placement still validates before output.
+The first subset supports contained plates only; unsupported REST features, ear-weighted meshes,
+ambiguous depth/visibility or clipped sprite rectangles are refused. A rig may declare
+`"storyboard_preview": {"src": "approved-scene.png", "sha256": "<64 lowercase hex characters>"}`
+as a hash-bound explicit scene fallback for an unsupported subset case.
+When a rig is previewed, its inputs and the other declared shot inputs must remain outside the output
+tree (including resolved aliases); rig names must be single filename components. It cannot bypass invalid
+rig/track/assets and is never silently replaced by the plate alone. `report.json` lists the static
+route, captured preview hash and ignored animation; this is layout review, not Blender parity.
+
+`--camera-hints` (with `--storyboard`, on `cut`, `quick` and `watch`) adds a label above each still:
+"Requested camera: push — framing not evaluated" for a shot with a preset, "Auto camera: pending actor
+preparation" without one, and "Talking shot: mouth not animated here" for talking shots. The label sits in
+its own band and the picture is contained below it, so it never covers the image. It states what was asked
+for, not what the real cut will frame: a storyboard has no actor outlines, so it cannot know. The band grows, or the text shrinks (staying readable), to hold
+a tall or wide font; a label that still cannot fit is refused before anything is written. Labels are
+checked by the font coverage report and are not subtitles. Without the option, storyboards are unchanged.
 
 ## 1. Start with a draft
 

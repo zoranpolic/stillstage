@@ -92,18 +92,37 @@ def render_talking(image_path, track, output_dir, box=None, estimate=False, stre
     stage edits only the mouth rectangle. No audio is synthesized or modified.
     """
     fps, poses = validate_track(track)
-    with Image.open(image_path) as source:
-        image = source.convert('RGBA')
+    drawn = track.get('drawn')   # set only by validate_shot for mouth_mode "drawn"
+    if drawn is not None:
+        image = drawn['source']   # the checked, already decoded source: never re-read
+    else:
+        with Image.open(image_path) as source:
+            image = source.convert('RGBA')
     if (box is None) == (not estimate):
         raise ValueError('provide exactly one of mouth_box or estimate=True')
     box = estimate_mouth_box(image) if estimate else mouth_box(image, box)
-    # Validate strength before creating an output directory.
-    warp_frame(image, box, poses[0], strength)
+    if drawn is not None:
+        from . import drawn_mouth
+        make = lambda pose: drawn_mouth.frame(image, box, pose, drawn)
+    else:
+        make = lambda pose: warp_frame(image, box, pose, strength)
+    # Validate (strength, or the drawn inputs) before creating an output directory.
+    make(poses[0])
     dest = Path(output_dir)
     dest.mkdir(parents=True, exist_ok=False)
     for index, pose in enumerate(poses):
-        warp_frame(image, box, pose, strength).save(dest / f'{index:06d}.png')
-    return {'fps': fps, 'frames': len(poses), 'mouth_box': list(box),
+        make(pose).save(dest / f'{index:06d}.png')
+    if drawn is not None:
+        return {'fps': fps, 'frames': len(poses), 'mouth_box': list(box), 'mode': 'drawn',
+                'estimated': estimate, 'outside_region': 'decoded RGBA pixels exact outside the clean-patch mask',
+                'source_sha256': drawn['source_sha256'], 'clean_patch_sha256': drawn['sha256'],
+                'limitations': ['new illustrated pixels: drawn mouth shapes inside a manually made clean patch and mask',
+                                'the patch must cover the whole original mouth; the tool does not check that',
+                                'shapes are not fitted to the face; no teeth or tongue',
+                                'poses come from the supplied track; phonemes and likeness are not verified',
+                                'blink track ignored; no head motion',
+                                'encoded video cannot promise pixel identity']}
+    return {'fps': fps, 'frames': len(poses), 'mouth_box': list(box), 'mode': 'warp',
             'estimated': estimate, 'outside_region': 'decoded RGBA pixels exact in PNG frames',
             'limitations': ['small source-pixel warp only; no new teeth or mouth interior',
                             'blink track ignored; no head motion',
@@ -111,27 +130,81 @@ def render_talking(image_path, track, output_dir, box=None, estimate=False, stre
                             'encoded video cannot promise pixel identity']}
 
 
-def validate_shot(shot, fps=24):
-    """Load and validate an explicit talking shot before starting any rendering."""
+def pose_window(shot, film_start=None):
+    """Half-open [start, end) of a talking shot's poses within its track, or None for an exact-length track.
+
+    ``poses_start`` is an explicit frame offset. ``poses_align: "film"`` uses the shot's position in the
+    film (title frames included), which only a cut knows and passes as ``film_start``. The two are
+    mutually exclusive, so a stale hand-typed offset cannot hide behind alignment.
+    """
+    has_start, has_align = 'poses_start' in shot, 'poses_align' in shot
+    if has_start and has_align:
+        raise ValueError('use poses_align or poses_start, not both')
+    if not (has_start or has_align):
+        return None
+    if has_align:
+        if shot['poses_align'] != 'film':
+            raise ValueError('poses_align must be "film"')
+        if film_start is None:
+            raise ValueError('poses_align "film" needs the shot\'s film position: use it inside a cut')
+        start = film_start
+    else:
+        start = shot['poses_start']
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise ValueError('poses_start must be a nonnegative integer frame')
+    frames = shot.get('frames')
+    if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
+        raise ValueError('talking shot frames must be a positive integer')
+    return start, start + frames
+
+
+def validate_shot(shot, fps=24, film_start=None, expect_sha256=None):
+    """Load and validate an explicit talking shot before starting any rendering.
+
+    Returns the track to render (only this shot's window of poses) and the mouth box. Tracks are never
+    resampled or padded: a window the track does not cover is an error.
+    """
+    import hashlib
     import json
     if not isinstance(shot.get('poses'), (str, Path)):
         raise ValueError('talking shot requires a poses JSON path')
-    with open(shot['poses']) as f:
-        track = json.load(f)
+    with open(shot['poses'], 'rb') as f:
+        data = f.read()   # one read: the bytes hashed are the bytes parsed
+    digest = hashlib.sha256(data).hexdigest()
+    if expect_sha256 is not None and digest != expect_sha256:
+        raise ValueError(f'poses file {shot["poses"]} changed after the cut checked it')
+    track = json.loads(data)
     if not isinstance(track, dict):
         raise ValueError('poses JSON must be an object')
     track_fps, poses = validate_track(track)
     if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps) or track_fps != fps:
         raise ValueError('talking track fps must equal shot-list fps')
-    if isinstance(shot.get('frames'), bool) or not isinstance(shot.get('frames'), int) or len(poses) != shot['frames']:
-        raise ValueError('talking poses count must equal shot frames')
+    window = pose_window(shot, film_start)
+    if window is None:
+        if isinstance(shot.get('frames'), bool) or not isinstance(shot.get('frames'), int) or len(poses) != shot['frames']:
+            raise ValueError('talking poses count must equal shot frames')
+    else:
+        start, end = window
+        if end > len(poses):
+            raise ValueError(f'poses track has {len(poses)} frames; this shot needs frames {start} to {end}')
+        poses = poses[start:end]
+    track = {'fps': track_fps, 'poses': poses, 'sha256': digest}   # a private copy of what was read
+    mode = shot.get('mouth_mode', 'warp')
+    if mode not in ('warp', 'drawn'):
+        raise ValueError('mouth_mode must be "warp" or "drawn"')
+    if mode == 'drawn':
+        from . import drawn_mouth
+        image = drawn_mouth.read_source(shot)   # hashed and decoded from one read
+        box = mouth_box(image, shot.get('mouth_box'))
+        track['drawn'] = dict(drawn_mouth.load(shot, box), source=image)   # checked before any output
+        return track, box
     with Image.open(shot['src']) as image:
         box = mouth_box(image, shot.get('mouth_box'))
         warp_frame(image, box, poses[0], shot.get('strength', 1.))
     return track, box
 
 
-def render_shot(shot, out, fps=24, res=1080):
+def render_shot(shot, out, fps=24, res=1080, film_start=None, expect_sha256=None):
     """Render an explicit talking shot to MP4 without overwriting any output.
 
     Lossless frame preservation applies before the final fit/encode only.
@@ -144,7 +217,7 @@ def render_shot(shot, out, fps=24, res=1080):
         raise FileExistsError(output)
     if isinstance(res, bool) or not isinstance(res, int) or res < 2 or res % 2:
         raise ValueError('res must be a positive even integer')
-    track, box = validate_shot(shot, fps)
+    track, box = validate_shot(shot, fps, film_start, expect_sha256)
     width = (res * 16 // 9) // 2 * 2
     # Temporary frames are local to this call; no shared cache or source writes.
     with tempfile.TemporaryDirectory(prefix='stillstage-talking-') as tmp:

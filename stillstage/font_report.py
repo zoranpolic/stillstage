@@ -35,7 +35,7 @@ class FontCoverage:
     Only hashes, source enums, codepoints and unit indices reach report.json.
     The current util cmap reader's supported formats and limitations apply.
     """
-    def __init__(self, title, captions, font_path=None, caption_indices=None):
+    def __init__(self, title, captions, font_path=None, caption_indices=None, extra_units=(), snapshot_rows=()):
         self.request, self.environment = font_path, os.environ.get('STILLSTAGE_FONT')
         self.source_identity = {'selector_sha256': _sha(util.__file__), 'diagnostic_sha256': _sha(__file__)}
         self.units = []
@@ -46,6 +46,7 @@ class FontCoverage:
         if len(indices) != len(captions):
             raise ValueError('caption index count differs')
         units.extend(({'kind': 'caption', 'index': indices[i], 'visible_index': i}, c['text']) for i, c in enumerate(captions))
+        units.extend(extra_units)   # e.g. storyboard camera-hint labels: (unit dict, text)
         for unit, text in units:
             if not text or not text.strip():
                 continue
@@ -75,6 +76,9 @@ class FontCoverage:
                 row['status'], row['missing'] = 'unknown', []
                 row['issues'].append('check_failed_' + type(error).__name__)
             self.units.append(row)
+        # rows snapshotted earlier by another instance, before their text was first drawn (storyboard camera
+        # hints); finish() re-checks them for drift like every other unit
+        self.units.extend(snapshot_rows)
 
     def _source(self, chosen):
         if not chosen:

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+Lip-sync from one song-length track, optional drawn mouths for cartoon stills, rig shots and camera-hint labels in storyboards.
+
+- Talking shots can use `"mouth_mode": "drawn"`: simple drawn mouth shapes for cartoon stills, inside the binary alpha mask of an artist-prepared clean patch, bound by hash to both the patch and the source still. REST and MBP keep the original mouth exactly; the warp stays the default.
+- `--camera-hints` (storyboards only, on `cut`, `quick` and `watch`) labels each still with its requested or automatic camera, in a band above the picture. The label says framing was not evaluated; storyboards without it are unchanged.
+- Restricted flat RGBA rig storyboards show a static REST composite after pure preflight, with a hash-bound explicit preview fallback; no Blender, cutout model or animated performance is used.
+- Talking shots can take their part of one song-length poses track: `"poses_align": "film"` uses the shot's place in the film (title and earlier shots included), and `"poses_start": N` gives an explicit offset. The track must cover the window at the same fps; it is never padded. The report lists each talking shot's window and the hash of the poses bytes that were checked; a poses file changed after that check stops the cut.
+- A second cut into the same folder (including `--changed` and `watch` rebuilds) now re-renders talking shots instead of failing because their earlier part exists.
+- Storyboards now include talking shots, shown as static images of their still with no mouth motion; their pose track must still validate. Unsupported rig profiles require a hash-bound explicit preview or are refused before output.
+
 ## 0.6.3
 
 Serbian captions that render, a storyboard-first watch, and chosen fonts for watch and quick.

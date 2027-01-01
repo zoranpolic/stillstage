@@ -39,14 +39,15 @@ def test_compose_shows_the_whole_source_without_cropping(tmp_path, size):
 
 def test_unsupported_kinds_are_named():
     shots = [{'name': 'a'}, {'name': 'b', 'kind': 'rig'}, {'name': 'c', 'kind': 'talking'}, {'name': 'd', 'kind': 'clip'}]
-    assert storyboard.unsupported(shots) == [('b', 'rig'), ('c', 'talking')]
+    assert storyboard.unsupported(shots) == []
+    assert storyboard.unsupported([{'name': 'x', 'kind': 'unknown'}]) == [('x', 'unknown')]
 
 
-def test_storyboard_rejects_rig_and_talking_before_any_output(tmp_path):
+def test_storyboard_rejects_invalid_rig_before_any_output(tmp_path):
     src = _still(tmp_path / 'a.png', (320, 180))
     spec = _spec(tmp_path, [{'name': 'a', 'src': src, 'frames': 4}, {'name': 'r', 'kind': 'rig', 'frames': 4}])
     out = tmp_path / 'out'
-    with pytest.raises(ValueError, match='unsupported: r \\(rig\\)'):
+    with pytest.raises(ValueError, match='manifest, poses and placement are required'):
         cut.cut(spec, str(out), storyboard=True)
     assert not (out / 'storyboard-clips').exists() and not (out / 'first-cut.mp4').exists()
 
@@ -159,3 +160,31 @@ def test_draft_or_normal_refuses_a_storyboard_folder_before_writing(tmp_path, dr
         cut.cut(str(tmp_path / 'missing-spec.json'), str(out), draft=draft)
     assert sorted(p.name for p in out.iterdir()) == ['first-cut.mp4', 'report.json']
     assert (out / 'first-cut.mp4').read_bytes() == b'preview'
+
+
+def _talking(tmp_path, frames=6, pose_count=None):
+    src = _still(tmp_path / 'face.png', (320, 180), (180, 120, 90))
+    poses = tmp_path / 'poses.json'
+    poses.write_text(json.dumps({'fps': 24, 'poses': ['REST', 'AI'] * ((pose_count or frames) // 2)}))
+    return {'kind': 'talking', 'name': 'face', 'src': src, 'poses': str(poses), 'mouth_box': [140, 100, 40, 20],
+            'frames': frames}
+
+
+@needs_media
+def test_storyboard_shows_a_talking_shot_as_its_still(tmp_path, monkeypatch):
+    import stillstage.talking as talking
+    monkeypatch.setattr(talking, 'render_shot', lambda *a, **k: pytest.fail('storyboard must not animate the mouth'))
+    a = _still(tmp_path / 'a.png', (320, 180))
+    spec = _spec(tmp_path, [{'name': 'a', 'src': a, 'frames': 4}, _talking(tmp_path)])
+    out = tmp_path / 'out'
+    report = cut.cut(spec, str(out), storyboard=True)
+    assert report['mode'] == 'storyboard' and report['frames'] == 10 and report['clock_ok']
+    assert (out / 'storyboard-clips' / '001-face.mp4').is_file()
+
+
+def test_storyboard_still_validates_talking_shots_before_output(tmp_path):
+    spec = _spec(tmp_path, [_talking(tmp_path, frames=6, pose_count=4)])   # poses do not match frames
+    out = tmp_path / 'out'
+    with pytest.raises(ValueError, match='poses count must equal shot frames'):
+        cut.cut(spec, str(out), storyboard=True)
+    assert not (out / 'storyboard-clips').exists()

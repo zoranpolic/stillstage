@@ -14,6 +14,7 @@ def main(argv=None):
     w.add_argument('--font', help='explicit font file, watched by content for captions and titles')
     w.add_argument('--res', type=int, default=540); w.add_argument('--backend', default='local')
     w.add_argument('--storyboard', action='store_true', help='publish a model-free layout storyboard before each real preview')
+    w.add_argument('--camera-hints', action='store_true', help='label each storyboard frame with its requested or automatic camera (not evaluated framing)')
     w.add_argument('--poll', type=float, default=1.); w.add_argument('--debounce', type=float, default=1.)
 
     plan = sub.add_parser('plan', help='CSV shot timings, or a folder of stills -> shots.json (no rendering)')
@@ -35,6 +36,7 @@ def main(argv=None):
     q.add_argument('--draft', action='store_true', help='540p ultrafast preview (see cut --draft)')
     q.add_argument('--storyboard', action='store_true',
                    help='model-free layout/timing preview in out/storyboard (see cut --storyboard)')
+    q.add_argument('--camera-hints', action='store_true', help='label each storyboard frame with its requested or automatic camera (not evaluated framing)')
     q.add_argument('--overwrite', action='store_true', help='replace an existing out/shots.json')
     e = sub.add_parser('export', help='explicit rendered clips -> editor timeline, EDL and SRT')
     e.add_argument('shots'); e.add_argument('clips', help='JSON list of rendered clip paths, relative to this file')
@@ -52,6 +54,7 @@ def main(argv=None):
     c.add_argument('--storyboard', action='store_true',
                    help='model-free 540p preview of order, timing and captions: each still shown whole, no actor '
                         'motion, no cutouts; not release-quality')
+    c.add_argument('--camera-hints', action='store_true', help='label each storyboard frame with its requested or automatic camera (not evaluated framing)')
     c.add_argument('--font'); c.add_argument('--no-smear', action='store_true')
 
     p = sub.add_parser('prep', help='still -> actor layers + clean plate')
@@ -104,8 +107,13 @@ def main(argv=None):
     if a.cmd == 'watch':
         from .watch import watch
         options = dict(res=a.res, backend=a.backend, poll=a.poll, debounce=a.debounce)
+        if a.camera_hints and not a.storyboard:
+            print('watch: --camera-hints needs --storyboard', file=sys.stderr)
+            return 2
         if a.storyboard:
             options['storyboard'] = True
+        if a.camera_hints:
+            options['camera_hints'] = True
         if a.font is not None:
             options['font_path'] = a.font
         watch(a.shots, a.out, **options)
@@ -113,6 +121,9 @@ def main(argv=None):
     if a.cmd == 'quick':
         if a.draft and a.storyboard:
             print('quick: choose --draft or --storyboard, not both', file=sys.stderr)
+            return 2
+        if a.camera_hints and not a.storyboard:
+            print('quick: --camera-hints needs --storyboard', file=sys.stderr)
             return 2
         from pathlib import Path
         from .plan import plan_dir
@@ -137,6 +148,8 @@ def main(argv=None):
                                    key=str.casefold) if folder.is_dir() else None}
         if font_path is not None:
             inputs['font'] = font_path
+        if a.camera_hints:
+            inputs['camera_hints'] = True   # recorded only when set, so older quick.json files still match
         # A folder holding only an earlier quick draft (its plan, draft/ and the shared matting/) is ours:
         # cut again from that plan, so a normal cut after a draft reuses the draft's model mattes.
         follow_on = (not a.overwrite and out.is_dir()
@@ -148,6 +161,8 @@ def main(argv=None):
                 before = json.loads((out / 'quick.json').read_text())
             except (OSError, ValueError):
                 before = None
+            if isinstance(before, dict) and not a.storyboard:
+                before = {k: v for k, v in before.items() if k != 'camera_hints'}   # a storyboard-only label
             if before != inputs:
                 print(f'quick: the stills folder or options differ from the earlier preview in {out}; '
                       'pass --overwrite to plan again', file=sys.stderr)
@@ -179,7 +194,8 @@ def main(argv=None):
             os.environ['STILLSTAGE_ALPHA_CACHE_DIR'] = str(out / 'matting')
         try:
             font_options = {'font_path': font_path} if font_path is not None else {}
-            report = cut(str(shots), str(target), draft=a.draft, storyboard=a.storyboard, **font_options)
+            hint_options = {'camera_hints': True} if a.camera_hints else {}
+            report = cut(str(shots), str(target), draft=a.draft, storyboard=a.storyboard, **font_options, **hint_options)
         finally:
             if saved is None:
                 os.environ.pop('STILLSTAGE_ALPHA_CACHE_DIR', None)
@@ -212,7 +228,7 @@ def main(argv=None):
     elif a.cmd == 'cut':
         from .cut import cut
         rep = cut(a.shots, a.out, a.backend, a.workers, a.res, a.limit, a.font, not a.no_smear, a.renderer, changed=a.changed, draft=a.draft,
-                  storyboard=a.storyboard)
+                  storyboard=a.storyboard, camera_hints=a.camera_hints)
         print(json.dumps(rep, indent=1))
         return 0 if rep['clock_ok'] and not rep['dark_top_frames'] and not rep['dark_bottom_frames'] else 1
     if a.cmd == 'prep':

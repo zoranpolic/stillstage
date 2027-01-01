@@ -19,19 +19,56 @@ def load_spec(path):
         for k in ('src', 'after_still', 'poses', 'manifest'):
             if k in s:
                 s[k] = fix(s[k])
+        if isinstance(s.get('clean_patch'), str):
+            s['clean_patch'] = fix(s['clean_patch'])   # drawn-mouth patch, relative to the shot list
         if isinstance(s.get('placement'), str):
             s['placement'] = fix(s['placement'])          # a placement JSON file, relative to the shot list
         elif isinstance(s.get('placement'), dict) and 'plate' in s['placement']:
             s['placement']['plate'] = fix(s['placement']['plate'])
         elif 'placement' in s:
             raise ValueError(f'shot {s.get("name")}: placement must be an object or a path to a JSON file')
+        preview = s.get('storyboard_preview')
+        if isinstance(preview, dict) and isinstance(preview.get('src'), str):
+            preview['src'] = fix(preview['src'])
     if spec.get('audio'):
         spec['audio'] = fix(spec['audio'])
     return spec
 
 
+def film_starts(spec):
+    """Each shot's first frame in the finished film: title frames plus every earlier shot's frames.
+
+    Transitions blend over the incoming shot's own first frames and do not shorten budgets, so they
+    do not move these positions.
+    """
+    at = (spec.get('title') or {}).get('frames', 0) or 0
+    starts = []
+    for s in spec['shots']:
+        starts.append(at)
+        frames = s.get('frames')
+        at += frames if isinstance(frames, int) and not isinstance(frames, bool) else 0
+    return starts
+
+
+def _talking_poses(shots, starts, track_sha):
+    """Which poses each talking shot used: track file, the SHA-256 of the bytes validated (and, in a
+    normal cut, checked again when rendered), and the window within it. The file is not re-read here."""
+    from .talking import pose_window
+    rows = []
+    for i, s in enumerate(shots):
+        if s.get('kind') != 'talking':
+            continue
+        window = pose_window(s, starts[i])
+        rows.append({'shot': s['name'], 'track': os.path.basename(str(s.get('poses', ''))), 'track_sha256': track_sha.get(i),
+                     'alignment': 'film' if 'poses_align' in s else 'start' if 'poses_start' in s else 'exact',
+                     'film_start': starts[i], 'window': list(window) if window else [0, s['frames']]})
+    return rows
+
+
 def validate(spec):
     errs = []
+    starts = film_starts(spec)
+    track_sha = {}   # talking shot index -> SHA-256 of the poses bytes validated
     if spec.get('caption_layout', 'overlay') not in ('overlay', 'gutter'):
         errs.append('caption_layout must be overlay or gutter')
     for i, s in enumerate(spec['shots']):
@@ -46,7 +83,7 @@ def validate(spec):
         if s['kind'] == 'talking':
             from .talking import validate_shot
             try:
-                validate_shot(s, spec.get('fps', 24))
+                track_sha[i] = validate_shot(s, spec.get('fps', 24), starts[i])[0]['sha256']
             except (ValueError, OSError, TypeError, KeyError) as e:
                 errs.append(f'shot {i}: {e}')
     try:
@@ -57,6 +94,7 @@ def validate(spec):
         errs.append(str(e))
     if errs:
         raise ValueError('; '.join(errs))
+    return track_sha
 
 
 def _loadavg():
@@ -85,19 +123,22 @@ def _font_coverage_unknown(error):
 
 
 def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None,
-        changed=False, draft=False, storyboard=False):
+        changed=False, draft=False, storyboard=False, camera_hints=False):
     """Cut a film from a shot list and return its report. On a terminal, stderr shows a live progress line."""
     progress.start(prepared=0, rendered=0)
     try:
         return _cut(spec_path, out, backend=backend, workers=workers, res=res, limit=limit, font_path=font_path,
-                    smear=smear, renderer=renderer, changed=changed, draft=draft, storyboard=storyboard)
+                    smear=smear, renderer=renderer, changed=changed, draft=draft, storyboard=storyboard,
+                    camera_hints=camera_hints)
     finally:
         progress.done()
 
 
 def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False,
-         storyboard=False):
+         storyboard=False, camera_hints=False):
     # None means normal1080/fast2d, or fixed540/fast2d with draft. Explicit conflicts reject.
+    if camera_hints and not storyboard:
+        raise ValueError('camera hints are a storyboard label only: use them with --storyboard')
     if storyboard and (draft or changed or backend != 'local' or renderer is not None or res not in (None, 540)):
         raise ValueError('storyboard is its own mode: no --draft, --changed, backend, renderer or resolution options')
     if draft and (res not in (None, 540) or renderer not in (None, 'fast2d') or backend != 'local'):
@@ -124,16 +165,45 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     fps = spec.get('fps', 24)
     shots = spec['shots'][:limit] if limit else spec['shots']
     spec['shots'] = shots
-    validate(spec)
+    track_sha = validate(spec) or {}
+    starts = film_starts(spec)
 
+    rig_previews = {}
+    rig_parts_real = None
     if storyboard:
         bad = storyboard_mod.unsupported(shots)
         if bad:   # before any output, and before any model path could be reached
-            raise ValueError('storyboard shows stills and clips only; unsupported: ' +
+            raise ValueError('storyboard supports stills, clips and static talking/rig previews; unsupported: ' +
                              ', '.join(f'{n} ({k})' for n, k in bad))
+        if any(s.get('kind') == 'rig' for s in shots):
+            rig_parts_real = os.path.join(os.path.realpath(out), storyboard_mod.CLIP_DIR)
+            if os.path.realpath(parts_dir) != rig_parts_real:
+                raise ValueError('rig storyboard parts directory must not redirect outside its output path')
+        from . import storyboard_rigs
+        rig_previews = storyboard_rigs.prepare(shots, fps, res, output_dir=out,
+            extra_sources=(spec_path, spec.get('audio'), font_path, os.environ.get('STILLSTAGE_FONT')))
         spec['caption_layout'] = 'gutter'   # captions beside the picture, never over it
+        if camera_hints:
+            from .presets import PRESETS
+            unknown = [f'{x["name"]} ({x["preset"]!r})' for x in shots
+                       if x.get('kind', 'still') == 'still' and x.get('preset') is not None and x['preset'] not in PRESETS]
+            if unknown:
+                raise ValueError('unknown camera preset: ' + ', '.join(unknown))
+            # snapshot the label fonts first, before they are measured for layout or drawn; the final
+            # report re-checks them, so a font that changes after this point is reported as changed
+            try:
+                from . import font_report
+                hint_rows = font_report.FontCoverage(
+                    None, [], font_path,
+                    extra_units=[({'kind': 'camera_hint', 'index': i}, storyboard_mod.camera_hint(x))
+                                 for i, x in enumerate(shots) if storyboard_mod.camera_hint(x)]).units
+            except Exception as error:   # advisory only: never stops the storyboard
+                hint_rows, hint_error = None, error
+            labels = [storyboard_mod.camera_hint(x) for x in shots if storyboard_mod.camera_hint(x)]
+            hint_layout = storyboard_mod.hint_layout(labels, res, font_path) if labels else None   # before output
         os.makedirs(parts_dir, exist_ok=True)
-        be = storyboard_mod.StoryboardBackend(workers=workers)
+        be = storyboard_mod.StoryboardBackend(workers=workers, camera_hints=camera_hints, font_path=font_path,
+                                               hint_layout=hint_layout if camera_hints else None)
     else:
         be = backends.load(backend, workers=workers, renderer=renderer)
     if draft:
@@ -155,6 +225,8 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         cache_hit = None
         if s['kind'] == 'clip' and storyboard:
             path = storyboard_mod.render_clip(s, o, fps, res)   # whole source, never cropped
+        elif s['kind'] == 'talking' and storyboard:
+            path = be.render_one(s, o, fps, res)   # its still, whole, for its frames: no mouth motion
         elif s['kind'] == 'clip':
             if imported_cache is None:
                 path = clips.render_clip(s, o, fps, res)
@@ -162,7 +234,41 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
                 path, cache_hit = imported_cache.render(s, o, fps, res)
         elif s['kind'] == 'talking':
             from .talking import render_shot
-            path = render_shot(s, o, fps=fps, res=res)
+            # render_shot never overwrites, so a rebuild renders inside a private directory of this
+            # cut's own parts folder and then replaces its earlier part there, and nowhere else.
+            import tempfile
+            parts_real = os.path.realpath(parts_dir)
+            if os.path.dirname(os.path.realpath(o)) != parts_real or os.path.basename(o) in ('', '.', '..'):
+                raise ValueError(f'talking shot name {s["name"]!r} would write outside {parts_dir}')
+            private = tempfile.mkdtemp(prefix=f'.{i:03d}-talking-', dir=parts_dir)   # mode 0700, ours alone
+            staged = os.path.join(private, 'talking.mp4')                           # absent until rendered
+            try:
+                render_shot(s, staged, fps=fps, res=res, film_start=starts[i], expect_sha256=track_sha.get(i))
+                os.replace(staged, o)
+            except FileExistsError:
+                raise   # render_shot refused a file it did not make: leave it, and its folder, alone
+            except BaseException:
+                if os.path.lexists(staged):
+                    os.unlink(staged)   # a partial file render_shot itself created
+                os.rmdir(private)
+                raise
+            else:
+                os.rmdir(private)
+            path = o
+        elif s['kind'] == 'rig' and storyboard:
+            if os.path.realpath(parts_dir) != rig_parts_real:
+                raise ValueError('rig storyboard parts directory changed')
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix='.rig-', dir=parts_dir) as work:
+                stage = os.path.join(work, 'stage.png')
+                with open(stage, 'xb') as image:
+                    image.write(rig_previews[i]['png'])
+                staged = os.path.join(work, 'preview.mp4')
+                be.render_one(dict(s, src=stage), staged, fps, res)
+                if os.path.realpath(parts_dir) != rig_parts_real:
+                    raise ValueError('rig storyboard parts directory changed')
+                os.replace(staged, o)
+            path = o
         elif s['kind'] == 'rig':
             try:
                 from . import rig
@@ -246,7 +352,11 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     coverage_started = time.perf_counter()
     try:
         from . import font_report
-        font_check = font_report.FontCoverage(spec.get('title'), visible_captions, font_path, caption_indices=visible_caption_indices)
+        if camera_hints and hint_rows is None:
+            raise hint_error
+        font_check = font_report.FontCoverage(spec.get('title'), visible_captions, font_path,
+                                              caption_indices=visible_caption_indices,
+                                              **({'snapshot_rows': hint_rows} if camera_hints and hint_rows else {}))
         font_coverage = None
     except Exception as error:
         font_check, font_coverage = None, _font_coverage_unknown(error)
@@ -345,6 +455,15 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         report['smear_before_safe'] = initial_scan
         report['safe_smear_retries'] = [shots[i]['name'] for i in fallback_attempts]
     report['caption_layout'] = caption_report
+    report['talking_poses'] = _talking_poses(shots, starts, track_sha)
+    if storyboard:
+        report['camera_hints'] = None if not camera_hints else {
+            'framing_evaluated': False,
+            'shots': [{'shot': x['name'], 'kind': x.get('kind', 'still'), 'label': storyboard_mod.camera_hint(x),
+                       'requested_preset': x.get('preset'), 'source': 'explicit' if x.get('preset') is not None else 'auto'}
+                      for x in shots if storyboard_mod.camera_hint(x)]}
+    if rig_previews:
+        report['storyboard_rigs'] = storyboard_rigs.report(rig_previews, shots)
     report['shot_risk'] = be.risk_report() if hasattr(be, 'risk_report') else []
     # Shots where motion reveals the most fill: look at these first (ranking only, not a verdict).
     # Damped shots stay listed by their undamped score: damping shrinks a bad fill, it does not repair it.

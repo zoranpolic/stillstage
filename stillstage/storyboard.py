@@ -9,7 +9,7 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-SUPPORTED_KINDS = ('still', 'clip')
+SUPPORTED_KINDS = ('still', 'clip', 'talking', 'rig')   # a talking shot is shown as its still, mouth unmoved
 CLIP_DIR = 'storyboard-clips'   # every storyboard part (stills, clips, title) lives here, never in clips/
 
 
@@ -32,14 +32,70 @@ def check_output_folder(out):
 
 
 def unsupported(shots):
-    """Names and kinds of shots a storyboard cannot show (rigs and talking shots need their own renderers)."""
+    """Names and kinds not handled by the storyboard preview routes."""
     return [(s.get('name'), s.get('kind', 'still')) for s in shots if s.get('kind', 'still') not in SUPPORTED_KINDS]
 
 
-def compose(src, res):
-    """The preview frame: the whole source centred over a blurred, cover-scaled copy of itself (res*16/9 x res)."""
-    from PIL import Image, ImageFilter
+def camera_hint(shot):
+    """The opt-in storyboard label for a shot, or None. It states the request only: a storyboard has no actor
+    bounds, so it never claims to show or check the framing the real cut will choose."""
+    kind = shot.get('kind', 'still')
+    if kind == 'talking':
+        return 'Talking shot: mouth not animated here'
+    if kind != 'still':
+        return None
+    preset = shot.get('preset')
+    if preset is None:
+        return 'Auto camera: pending actor preparation'
+    return f'Requested camera: {preset} \u2014 framing not evaluated'
+
+
+def hint_band(res):
+    """Default height of the label band above the picture: 45 px at 540p, so its text stays about 19 px tall
+    after the storyboard's caption gutter scales the frame to roughly 70%."""
+    return max(24, res // 12)
+
+
+def hint_layout(labels, res, font_path=None):
+    """(band height, font size) that holds the measured ink of every label, checked before any output.
+
+    Starts from the default band and text size. Ink taller than the band grows the band, up to res/6; ink
+    wider than the frame, or taller than res/6, shrinks the text, not below res/36 (still readable). A label
+    that cannot fit either way is refused rather than painted over the picture."""
+    from PIL import Image, ImageDraw
+    from . import util
+    w = res * 16 // 9
+    band = hint_band(res)
+    margin = max(2, band // 10)
+    size, smallest, tallest = max(10, band * 3 // 5), max(10, res // 36), res // 6
+    draw = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+    def ink(sz):
+        boxes = [draw.textbbox((0, 0), t, font=util.font(sz, font_path, text=t)) for t in labels]
+        return max(b[2] - b[0] for b in boxes), max(b[3] - b[1] for b in boxes)
+    rule = max(1, res // 270)
+    while True:
+        iw, ih = ink(size)
+        need = ih + 2 * margin + rule
+        if (iw <= w - band and need <= tallest) or size <= smallest:
+            break
+        size -= 1
+    if iw > w - band:
+        raise ValueError(f'camera hint labels do not fit a {w}px wide frame in this font; choose another font')
+    if need > tallest:
+        raise ValueError(f'camera hint labels need a {need}px band in this font (most {tallest}px); choose another font')
+    return max(band, need), size
+
+
+def compose(src, res, label=None, font_path=None, layout=None):
+    """The preview frame: the whole source centred over a blurred, cover-scaled copy of itself (res*16/9 x res).
+
+    With a label, a cream band across the top carries it and the picture is contained in the area below, so
+    the label never covers source pixels (captions use the gutter at the bottom)."""
+    from PIL import Image, ImageDraw, ImageFilter
     w, h = res * 16 // 9, res
+    if label and layout is None:
+        layout = hint_layout([label], res, font_path)
+    band, size = layout if label else (0, 0)
     with Image.open(src) as im:
         im = im.convert('RGB')
         sw, sh = im.size
@@ -47,9 +103,20 @@ def compose(src, res):
         bg = im.resize((max(w, round(sw * cover)), max(h, round(sh * cover))), Image.BILINEAR)
         left, top = (bg.width - w) // 2, (bg.height - h) // 2
         bg = bg.crop((left, top, left + w, top + h)).filter(ImageFilter.GaussianBlur(res / 27))
-        fit = min(w / sw, h / sh)
+        fit = min(w / sw, (h - band) / sh)
         fg = im.resize((max(1, round(sw * fit)), max(1, round(sh * fit))), Image.LANCZOS)
-    bg.paste(fg, ((w - fg.width) // 2, (h - fg.height) // 2))
+    bg.paste(fg, ((w - fg.width) // 2, band + (h - band - fg.height) // 2))
+    if label:
+        from . import util
+        draw = ImageDraw.Draw(bg)
+        rule = max(1, res // 270)
+        # the caption gutter's cream and ink: a dark band would read as a black bar to the dark-edge check
+        draw.rectangle((0, 0, w - 1, band - 1), fill=(250, 244, 228))
+        draw.rectangle((0, band - rule, w - 1, band - 1), fill=(70, 50, 35))   # rule wholly inside the band
+        f = util.font(size, font_path, text=label)
+        box = draw.textbbox((0, 0), label, font=f)
+        room = band - rule
+        draw.text((band // 2 - box[0], (room - (box[3] - box[1])) // 2 - box[1]), label, font=f, fill=(60, 40, 30))
     return bg
 
 
@@ -84,15 +151,19 @@ def render_clip(shot, out, fps=24, res=540):
 
 
 class StoryboardBackend:
-    """Renders still shots for `cut(..., storyboard=True)`; other supported kinds use the usual clip path."""
+    """Renders still shots for `cut(..., storyboard=True)`, and talking shots as static images via render_one.
+    Imported clips use storyboard.render_clip (contained, not cropped).
+    Rig previews use a validated, captured static stage supplied by the cut."""
     renderer = 'storyboard'
 
-    def __init__(self, workers=None):
+    def __init__(self, workers=None, camera_hints=False, font_path=None, hint_layout=None):
         self.workers = workers or os.cpu_count() or 1   # light, single-threaded encodes: one per CPU
+        self.camera_hints, self.font_path, self.hint_layout = camera_hints, font_path, hint_layout
 
     def render_one(self, shot, path, fps, res):
         frame = path[:-4] + '.png'
-        compose(shot['src'], res).save(frame, compress_level=1)   # composed once, then held for the shot's frames
+        label = camera_hint(shot) if self.camera_hints else None
+        compose(shot['src'], res, label, self.font_path, self.hint_layout).save(frame, compress_level=1)   # composed once, then held
         n = int(shot['frames'])
         # decoded and converted once, then repeated by the loop filter (-loop 1 would re-read it every frame)
         cmd = ['ffmpeg', '-v', 'error', '-y', '-framerate', str(fps), '-i', frame,
