@@ -22,12 +22,15 @@ def read_regular(path):
     return payload, hashlib.sha256(payload).hexdigest()
 
 
-def prepared_identity(record, plan):
+def prepared_identity(record, plan, *, reader=None):
     """Observe final scene and rendered layers. No alpha analysis or image decoding.
 
     Indices refer to scene.actors, not framing extras. Paths follow the renderer's
     current-working-directory semantics instead of introducing another path base.
+    Optional reader(path)->(bytes,sha256) bounds explicit diagnostic capture;
+    default callers retain read_regular behavior.
     """
+    reader = read_regular if reader is None else reader
     unknown = {'status': 'unknown', 'scene_sha256': None, 'actors': []}
     if not isinstance(plan, dict):
         return dict(unknown, reason='prepared_binding_unavailable')
@@ -41,14 +44,14 @@ def prepared_identity(record, plan):
         if plan.get('_caption_actual_mode') == 'camera_only_original':
             return dict(unknown, reason='safe_replaced')
         scene_path = os.path.join(os.path.dirname(os.path.abspath(plan['plate'])), 'scene.json')
-        payload, scene_sha = read_regular(scene_path)
+        payload, scene_sha = reader(scene_path)
         if scene_sha != record.get('prepared_scene_sha256'):
             return dict(unknown, scene_sha256=scene_sha, reason='scene_mismatch')
         scene = json.loads(payload)
         if [scene['W'], scene['H']] != record['source_size'] or [plan['W'], plan['H']] != record['source_size']:
             return dict(unknown, scene_sha256=scene_sha, reason='dimensions_mismatch')
         source_path = scene['source']
-        _, source_sha = read_regular(source_path)
+        _, source_sha = reader(source_path)
         if source_sha != record['source_sha256']:
             return dict(unknown, scene_sha256=scene_sha, reason='source_mismatch')
         actors, rendered, framing = scene['actors'], plan['actors'], plan['framing_actors']
@@ -62,9 +65,9 @@ def prepared_identity(record, plan):
             if (actor['bbox'] != framing[index]['bbox'] or actor['base'] != framing[index]['base']
                     or actor['base'] != rendered[index]['base']):
                 return dict(unknown, scene_sha256=scene_sha, reason='final_actor_mismatch')
-            _, layer_sha = read_regular(actor['png'])
-            _, render_sha = read_regular(rendered[index]['png'])
-            _, framing_sha = read_regular(framing[index]['png'])
+            _, layer_sha = reader(actor['png'])
+            _, render_sha = reader(rendered[index]['png'])
+            _, framing_sha = reader(framing[index]['png'])
             if render_sha != layer_sha:
                 return dict(unknown, scene_sha256=scene_sha, reason='rendered_layer_mismatch')
             if framing_sha != layer_sha:
@@ -79,7 +82,7 @@ def prepared_identity(record, plan):
             observations.append({'index': index, 'layer_sha256': layer_sha,
                                  'bbox': list(actor['bbox']), 'base': list(actor['base'])})
         for path, expected in assets.items():
-            if read_regular(path)[1] != expected:
+            if reader(path)[1] != expected:
                 return dict(unknown, scene_sha256=scene_sha, reason='inputs_changed')
         return dict(unknown, status='verified', scene_sha256=scene_sha, actors=observations)
     except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):

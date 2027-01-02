@@ -100,6 +100,13 @@ def main(argv=None):
     o = sub.add_parser('overrides', help='prepared layers -> offline numbered override helper')
     o.add_argument('layers'); o.add_argument('out')
 
+    reveal = sub.add_parser('reveal-map', help='candidate source-grid guide and critical-region measurements from explicit layers')
+    reveal.add_argument('spec')
+    reveal.add_argument('--shot', required=True)
+    reveal.add_argument('--layers', required=True)
+    reveal.add_argument('--scale', type=float, help='one candidate scale in [0,1]; default: 1,.6,.35')
+    reveal.add_argument('--out', required=True, help='fresh PNG path; companion PNG.json is also created')
+
     sync = sub.add_parser('talking-sync', help='advisory pose-window activity versus explicitly supplied film-aligned vocals')
     sync.add_argument('cut_dir')
     sync.add_argument('--spec', required=True, help='exact original shot-list bytes matching report provenance')
@@ -113,6 +120,29 @@ def main(argv=None):
 
     sub.add_parser('presets', help='list camera presets')
     a = ap.parse_args(argv)
+
+    if a.cmd == 'reveal-map':
+        import math
+        if a.scale is not None and (not math.isfinite(a.scale) or not 0 <= a.scale <= 1):
+            ap.error('scale must be finite in [0,1]')
+        from .reveal_map_io import capture_reveal_inputs, reveal_map_diagnostic
+        from .helper_publication import publish_reveal_map
+        try:
+            capsule = capture_reveal_inputs(a.spec, a.shot, layers=a.layers)
+            png, report = reveal_map_diagnostic(capsule, scale=a.scale)
+            receipt = publish_reveal_map(png, report, a.out, protected_inputs=capsule.protected_paths)
+            payload = json.dumps(dict(receipt, diagnostics=report), indent=2, allow_nan=False)
+        except (OSError, ValueError) as exc:
+            faults = getattr(exc, 'cleanup_faults', None)
+            if faults:
+                try:
+                    details = json.dumps(faults, allow_nan=False)
+                except (TypeError, ValueError, OverflowError, RecursionError):
+                    details = 'unavailable'
+                print('cleanup/recovery details: ' + details, file=sys.stderr)
+            ap.error(str(exc))
+        print(payload)
+        return 0
 
     if a.cmd == 'talking-sync':
         from .talking_sync_command import analyze_cut_timing

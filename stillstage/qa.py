@@ -243,7 +243,7 @@ REVEALED_PCT = 1.0       # above this, idle motion is damped (MOTION_SCALES) unt
 MOTION_SCALES = (0.6, 0.35)
 
 
-def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_patch=4, want_mask=False, reveal_policy=None):
+def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_patch=4, want_mask=False, reveal_policy=None, *, batch_frames=False, per_region=False):
     """Where the filled plate would be seen, checked before any encode. Returns a dict:
 
     through_pct: percent of the frame where fill shows THROUGH a covering (translucent) figure. Used as an
@@ -269,7 +269,14 @@ def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_pa
     visible active region stays unknown.
     Original global metrics retain their two-frame sampling. on_exceeded does not
     execute an action here. Source-byte verification belongs to the caller;
-    policy validation/mapping perform no source-file IO."""
+    policy validation/mapping perform no source-file IO.
+
+    Opt-in batch_frames keeps two native frame generators for an exhaustive
+    policy trajectory; callers must admit both actor caches in their memory
+    budget. Opt-in per_region adds reference-equivalent region result records
+    using this same mapping/raw loop, not additional renders. Defaults retain
+    the original calls and result dictionary. Both generators close on exit.
+    """
     import cv2
     from . import fast2d
     result = {'through_pct': 0.0, 'revealed_pct': 0.0, 'frame': None}
@@ -286,6 +293,9 @@ def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_pa
                       critical_through_frame=None, critical_through_region=None,
                       critical_visible_fill_frame=None, critical_visible_fill_region=None)
     if not plan.get('actors') or not plan.get('motion'):
+        if per_region:
+            result['per_region'] = ([{'id':r['id'],'metrics':dict(result)} for r in policy['regions']]
+                                    if policy is not None else [])
         return result
     n = len(plan['camera'])
     disp = [max(abs(m[f][0]) * 3 + abs(m[f][3]) + (abs(m[f][1] - 1) + abs(m[f][2] - 1)) * 300
@@ -304,55 +314,90 @@ def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_pa
     through_frame = through_region = visible_frame = visible_region = None
     unknown = policy is not None and (policy.get('coverage') != 'complete' or not policy['regions'])
     policy_checked = set()
-    for f in (range(n) if policy is not None else sorted(sampled)):
-        one = dict(plan, camera=[plan['camera'][f]], motion=[[m[f]] for m in plan['motion']])
-        try:
-            a = next(fast2d.frames(one)).astype(np.float32)
-            b = next(fast2d.frames(dict(one, plate=source))).astype(np.float32)
-            coverage = fast2d.coverage(one, 0)
-            if policy is not None and (a.ndim != 3 or a.shape[2] != 3 or a.shape != b.shape or
-                    coverage.shape != a.shape[:2] or not np.isfinite(a).all() or
-                    not np.isfinite(b).all() or not np.isfinite(coverage).all()):
-                raise ValueError('incomplete/nonfinite policy pixels')
-        except (StopIteration, ValueError, TypeError, AttributeError, IndexError):
-            if policy is None:
-                raise
-            unknown = True
-            continue
-        differs = np.abs(a - b).mean(axis=2) > diff
-        covered = coverage > 0.02
-        through, revealed = patch_pct(differs & covered), patch_pct(differs & ~covered)
-        if policy is not None:
-            result['trajectory_through_pct'] = max(result['trajectory_through_pct'], through)
-            result['trajectory_revealed_pct'] = max(result['trajectory_revealed_pct'], revealed)
-        if f in sampled:
-            result['through_pct'] = max(result['through_pct'], through)
-            result['revealed_pct'] = max(result['revealed_pct'], revealed)
-            if (through, revealed) > best_key:
-                best_key, result['frame'] = (through, revealed), f
-                if want_mask:
-                    result['mask'] = cv2.erode(differs.astype(np.uint8), np.ones((solid, solid), np.uint8)) > 0
-        if policy is not None:
-            boxes, missing = mapped_regions(policy, plan, f, a.shape[0])
-            unknown = unknown or bool(missing)
-            raw_revealed = differs & ~covered
-            for region_id, rect in boxes:
-                x0,y0,x1,y1 = rect
-                left,top = max(0, math.floor(x0)),max(0, math.floor(y0))
-                right,bottom = min(a.shape[1], math.ceil(x1)),min(a.shape[0], math.ceil(y1))
-                if right <= left or bottom <= top:
-                    unknown = True
-                    continue
-                policy_checked.add(region_id)
-                fraction = float(100 * raw_revealed[top:bottom,left:right].mean())
-                through_fraction = float(100 * (differs & covered)[top:bottom,left:right].mean())
-                visible_fraction = float(100 * differs[top:bottom,left:right].mean())
-                if through_fraction > critical_through:
-                    critical_through, through_frame, through_region = through_fraction, f, region_id
-                if visible_fraction > critical_visible:
-                    critical_visible, visible_frame, visible_region = visible_fraction, f, region_id
-                if fraction > critical:
-                    critical,critical_frame,critical_region = fraction,f,region_id
+    region_states = {}
+    if per_region and policy is not None:
+        for row in policy['regions']:
+            region_states[row['id']] = dict(unknown=policy.get('coverage')!='complete',
+                critical=-1.,through=0.,visible=0.,frame=None,through_frame=None,
+                visible_frame=None,checked=set())
+    batch_a = batch_b = None
+    batch_mode = batch_frames and policy is not None
+    batch_started = False
+    try:
+        for f in (range(n) if policy is not None else sorted(sampled)):
+            one = dict(plan, camera=[plan['camera'][f]], motion=[[m[f]] for m in plan['motion']])
+            try:
+                if batch_mode and not batch_started:
+                    batch_started = True
+                    batch_a = fast2d.frames(plan)
+                    batch_b = fast2d.frames(dict(plan, plate=source))
+                a = next(batch_a if batch_mode else fast2d.frames(one)).astype(np.float32)
+                b = next(batch_b if batch_mode else fast2d.frames(dict(one, plate=source))).astype(np.float32)
+                coverage = fast2d.coverage(one, 0)
+                if policy is not None and (a.ndim != 3 or a.shape[2] != 3 or a.shape != b.shape or
+                        coverage.shape != a.shape[:2] or not np.isfinite(a).all() or
+                        not np.isfinite(b).all() or not np.isfinite(coverage).all()):
+                    raise ValueError('incomplete/nonfinite policy pixels')
+            except (StopIteration, ValueError, TypeError, AttributeError, IndexError):
+                if policy is None:
+                    raise
+                unknown = True
+                for state in region_states.values():
+                    state['unknown'] = True
+                continue
+            differs = np.abs(a - b).mean(axis=2) > diff
+            covered = coverage > 0.02
+            through, revealed = patch_pct(differs & covered), patch_pct(differs & ~covered)
+            if policy is not None:
+                result['trajectory_through_pct'] = max(result['trajectory_through_pct'], through)
+                result['trajectory_revealed_pct'] = max(result['trajectory_revealed_pct'], revealed)
+            if f in sampled:
+                result['through_pct'] = max(result['through_pct'], through)
+                result['revealed_pct'] = max(result['revealed_pct'], revealed)
+                if (through, revealed) > best_key:
+                    best_key, result['frame'] = (through, revealed), f
+                    if want_mask:
+                        result['mask'] = cv2.erode(differs.astype(np.uint8), np.ones((solid, solid), np.uint8)) > 0
+            if policy is not None:
+                boxes, missing = mapped_regions(policy, plan, f, a.shape[0])
+                unknown = unknown or bool(missing)
+                for region_id in missing:
+                    if region_id in region_states:
+                        region_states[region_id]['unknown'] = True
+                raw_revealed = differs & ~covered
+                for region_id, rect in boxes:
+                    x0,y0,x1,y1 = rect
+                    left,top = max(0, math.floor(x0)),max(0, math.floor(y0))
+                    right,bottom = min(a.shape[1], math.ceil(x1)),min(a.shape[0], math.ceil(y1))
+                    if right <= left or bottom <= top:
+                        unknown = True
+                        if region_id in region_states:
+                            region_states[region_id]['unknown'] = True
+                        continue
+                    policy_checked.add(region_id)
+                    fraction = float(100 * raw_revealed[top:bottom,left:right].mean())
+                    through_fraction = float(100 * (differs & covered)[top:bottom,left:right].mean())
+                    visible_fraction = float(100 * differs[top:bottom,left:right].mean())
+                    if through_fraction > critical_through:
+                        critical_through, through_frame, through_region = through_fraction, f, region_id
+                    if visible_fraction > critical_visible:
+                        critical_visible, visible_frame, visible_region = visible_fraction, f, region_id
+                    if fraction > critical:
+                        critical,critical_frame,critical_region = fraction,f,region_id
+                    if region_id in region_states:
+                        state=region_states[region_id]
+                        state['checked'].add(region_id)
+                        if fraction > state['critical']:
+                            state['critical'],state['frame']=fraction,f
+                        if through_fraction > state['through']:
+                            state['through'],state['through_frame']=through_fraction,f
+                        if visible_fraction > state['visible']:
+                            state['visible'],state['visible_frame']=visible_fraction,f
+    finally:
+        for iterator in (batch_a, batch_b):
+            close = getattr(iterator, 'close', None)
+            if close is not None:
+                close()
     if policy is not None:
         # Inactive windows are excluded; no visible active protection proves nothing.
         if not unknown and critical >= 0:
@@ -364,4 +409,25 @@ def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_pa
                           critical_region=critical_region,
                           reveal_status='exceeded' if reasons else 'clear', reveal_reasons=reasons)
         result['critical_checked_regions'] = sorted(policy_checked)
+    if per_region:
+        rows=[]
+        for region_id,state in region_states.items():
+            metrics={key:value for key,value in result.items()
+                     if not key.startswith('critical_') and key not in ('reveal_status','reveal_reasons')}
+            metrics.update(critical_revealed_pct=None,critical_frame=None,reveal_status='unknown',
+                critical_through_pct=None,critical_visible_fill_pct=None,
+                critical_through_frame=None,critical_through_region=None,
+                critical_visible_fill_frame=None,critical_visible_fill_region=None,
+                critical_checked_regions=sorted(state['checked']))
+            if not state['unknown'] and state['critical'] >= 0:
+                reasons=([] if state['critical'] <= budget else ['critical_reveal_budget']) + ([] if state['through']==0 else ['critical_show_through'])
+                metrics.update(critical_revealed_pct=state['critical'],critical_through_pct=state['through'],
+                    critical_visible_fill_pct=state['visible'],critical_frame=state['frame'],
+                    critical_region=region_id,critical_through_frame=state['through_frame'],
+                    critical_through_region=region_id if state['through_frame'] is not None else None,
+                    critical_visible_fill_frame=state['visible_frame'],
+                    critical_visible_fill_region=region_id if state['visible_frame'] is not None else None,
+                    reveal_status='exceeded' if reasons else 'clear',reveal_reasons=reasons)
+            rows.append({'id':region_id,'metrics':metrics})
+        result['per_region']=rows
     return result

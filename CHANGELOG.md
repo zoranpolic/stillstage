@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.1
+
+A reveal map for authoring motion limits.
+
+- `stillstage reveal-map SPEC --shot NAME --layers DIR [--scale S] --out guide.png` shows, on the original picture, where the still's motion would uncover filled-in background, using existing prepared layers. For each candidate scale (by default 1, 0.6 and 0.35), the JSON sidecar gives the source-grid uncovered area and, for a shot with `reveal_policy`, critical-region measurements using the cut renderer's native QA on that candidate plan. It does not prepare images, accept owners or change a spec, and it refuses to overwrite existing output. On the test film, on one Mac, the three checked shots took about 51, 24 and 3 seconds at full resolution. See `docs/reveal-map.md`.
+- Normal rendered movie output is unchanged from 0.8.0 when the helper is not run. The map is a guide for choosing scales and regions, not final-cut clearance.
+
 ## 0.8.0
 
 Captions that avoid author-marked hands and props, motion limits that protect marked structure from filled-in background, a talking-shot timing check, exact audio frame timing for lip-sync, a provenance record in each report, and a faster full-quality cut. Caption-protection and reveal policies are opt-in, and the new diagnostic commands run only when requested. With those policies absent, the movie output was byte-identical to 0.7.1 on the test film. Audio-derived mouth-state timing changes where the correction described below applies.
