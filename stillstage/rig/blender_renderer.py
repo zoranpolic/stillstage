@@ -173,6 +173,7 @@ for name in ['use_shadows', 'use_fast_gi', 'use_raytracing']:
 sc.render.resolution_x = 1920
 sc.render.resolution_y = 1080
 sc.render.resolution_percentage = 100
+sc.render.pixel_aspect_x = sc.render.pixel_aspect_y = 1.0
 sc.render.fps = 24
 sc.frame_start = 1
 sc.frame_end = NF

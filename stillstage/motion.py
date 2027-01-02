@@ -1,7 +1,7 @@
 """Prepared layers -> moving shot (MP4), with the fast 2D renderer (default) or Blender."""
 import json, os, subprocess, tempfile
 from .presets import camera_path, actor_motion, framing_diagnostic, choose_preset
-from .util import find_blender
+from .util import find_blender, validate_resolution
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'blender', 'motion_scene.py')
 
@@ -46,6 +46,7 @@ def renderer_file(renderer):
 
 def render_shot(layers_dir, frames, out, preset=None, fps=24, res=1080, blender=None, quiet=True, renderer='fast2d',
                 motion_scale=1.0, encode_preset=None, interp=None):
+    res = validate_resolution(res)
     if renderer not in RENDERERS:
         raise ValueError(f'unknown renderer {renderer!r}; choose from {RENDERERS}')
     with open(os.path.join(layers_dir, 'scene.json')) as f:

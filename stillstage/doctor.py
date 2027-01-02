@@ -109,7 +109,9 @@ def inspect_environment():
         try:
             versions[name] = _version(name)
             add(name, versions[name] is not None, versions[name],
-                'From a source checkout, run python -m pip install -e ".[cutout]" in this environment.')
+                'Install the cutout extra in this environment: python -m pip install '
+                '"stillstage[cutout] @ git+https://github.com/zoranpolic/stillstage", '
+                'or from a source checkout, python -m pip install -e ".[cutout]".')
         except Exception as exc:
             versions[name] = None
             add(name, False, f'{type(exc).__name__}: {exc}', 'Repair this environment\'s package installation.')

@@ -55,6 +55,7 @@ for f, (cx, cy, s) in enumerate(plan['camera'], start=1):
 sc.frame_start, sc.frame_end = 1, NF
 sc.render.fps = FPS
 sc.render.resolution_x, sc.render.resolution_y = plan['res'] * 16 // 9, plan['res']
+sc.render.pixel_aspect_x = sc.render.pixel_aspect_y = 1.0
 sc.render.engine = 'BLENDER_EEVEE_NEXT' if 'BLENDER_EEVEE_NEXT' in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items.keys() else 'BLENDER_EEVEE'
 sc.view_settings.view_transform = 'Standard'
 if hasattr(sc.render.image_settings, 'media_type'):

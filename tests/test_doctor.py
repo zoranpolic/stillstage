@@ -50,6 +50,10 @@ def test_missing_packages_skip_import_and_weight_checks(monkeypatch):
     assert not checks['ffmpeg']['ok'] and not checks['ffprobe']['ok']
     assert 'PATH' in checks['ffmpeg']['fix']
     assert all('fix' in row for row in report['checks'] if not row['ok'])
+    for name in ('rembg', 'onnxruntime'):
+        fix = checks[name]['fix']
+        assert '"stillstage[cutout] @ git+https://github.com/zoranpolic/stillstage"' in fix
+        assert 'pip install -e ".[cutout]"' in fix
 
 
 def test_missing_or_directory_weights_are_not_ready(tmp_path, monkeypatch):

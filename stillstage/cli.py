@@ -2,6 +2,14 @@
 import argparse, json, sys
 
 
+def _resolution(value):
+    from .util import validate_resolution
+    try:
+        return validate_resolution(int(value))
+    except (ValueError, TypeError) as error:
+        raise argparse.ArgumentTypeError(f'invalid resolution: {error}') from None
+
+
 def _mouth_patch_box(value):
     try:
         parts = [int(v.strip()) for v in value.split(",")]
@@ -14,6 +22,8 @@ def _mouth_patch_box(value):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='stillstage', description='Turn still pictures and a shot list into a moving first cut.')
+    from . import __version__
+    ap.add_argument('--version', action='version', version=f'stillstage {__version__}')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     mp = sub.add_parser('mouth-patch', help='make a model-free clean patch from a binary mouth mask')
@@ -30,7 +40,7 @@ def main(argv=None):
     w = sub.add_parser('watch', help='rebuild serial draft previews when input content changes')
     w.add_argument('shots'); w.add_argument('--out')
     w.add_argument('--font', help='explicit font file, watched by content for captions and titles')
-    w.add_argument('--res', type=int, default=540); w.add_argument('--backend', default='local')
+    w.add_argument('--res', type=_resolution, default=540); w.add_argument('--backend', default='local')
     w.add_argument('--storyboard', action='store_true', help='publish a model-free layout storyboard before each real preview')
     w.add_argument('--camera-hints', action='store_true', help='label each storyboard frame with its requested or automatic camera (not evaluated framing)')
     w.add_argument('--poll', type=float, default=1.); w.add_argument('--debounce', type=float, default=1.)
@@ -65,7 +75,7 @@ def main(argv=None):
     c.add_argument('--backend', default='local', help="'local' or package.module:factory")
     c.add_argument('--renderer', default=None, choices=['fast2d', 'blender'],
                    help='still-shot renderer: fast2d (2D compositing, no Blender needed) or blender')
-    c.add_argument('--workers', type=int, default=None, help='prep/render threads (default: 6, or fewer on smaller machines)'); c.add_argument('--res', type=int, default=None)
+    c.add_argument('--workers', type=int, default=None, help='prep/render threads (default: 6, or fewer on smaller machines)'); c.add_argument('--res', type=_resolution, default=None)
     c.add_argument('--limit', type=int, default=0, help='only the first N shots')
     c.add_argument('--changed', action='store_true', help='reuse verified unchanged local still and imported clips; report reused/rendered indexes')
     c.add_argument('--draft', action='store_true', help='540p fast2d ultrafast preview; skips post-render smear only')
@@ -81,7 +91,7 @@ def main(argv=None):
 
     m = sub.add_parser('motion', help='prepared layers -> one moving shot')
     m.add_argument('layers'); m.add_argument('out'); m.add_argument('--seconds', type=float, default=5)
-    m.add_argument('--preset', help='camera preset (default: composition auto-choice)'); m.add_argument('--fps', type=int, default=24); m.add_argument('--res', type=int, default=1080)
+    m.add_argument('--preset', help='camera preset (default: composition auto-choice)'); m.add_argument('--fps', type=int, default=24); m.add_argument('--res', type=_resolution, default=1080)
     m.add_argument('--renderer', default='fast2d', choices=['fast2d', 'blender'])
 
     v = sub.add_parser('visemes', help='vocal stem -> mouth poses + blinks for a rig')
@@ -118,7 +128,7 @@ def main(argv=None):
     zones.add_argument('--layers', required=True, help='explicit existing prepared directory; not a verified final-cut selection')
     zones.add_argument('--regions', help='proposed region JSON; conflicts with inline caption_protection')
 
-    sub.add_parser('presets', help='list camera presets')
+    sub.add_parser('presets', help='list camera presets with what each does')
     a = ap.parse_args(argv)
 
     if a.cmd == 'reveal-map':
@@ -320,7 +330,13 @@ def main(argv=None):
         rep = cut(a.shots, a.out, a.backend, a.workers, a.res, a.limit, a.font, not a.no_smear, a.renderer, changed=a.changed, draft=a.draft,
                   storyboard=a.storyboard, camera_hints=a.camera_hints)
         print(json.dumps(rep, indent=1))
-        return 0 if rep['clock_ok'] and not rep['dark_top_frames'] and not rep['dark_bottom_frames'] else 1
+        edges_ok = not (rep['dark_top_frames'] or rep['dark_bottom_frames'])
+        # The full report stays on stdout (and in out/report.json); a person at the terminal gets quick's summary.
+        print(f"{rep['shots']} shots, {rep['frames']} frames, clock {'ok' if rep['clock_ok'] else 'FAILED'}, "
+              f"edges {'ok' if edges_ok else 'FAILED'}, {rep['total_s']:.1f} s -> {rep['out']}", file=sys.stderr)
+        if rep.get('review_sheet'):
+            print(f"review first: {rep['review_sheet']}", file=sys.stderr)
+        return 0 if rep['clock_ok'] and edges_ok else 1
     if a.cmd == 'prep':
         from . import prep
         sc = prep.prepare(a.image, a.out, prep._session(a.model), overwrite=a.overwrite)
@@ -352,8 +368,15 @@ def main(argv=None):
         print(json.dumps(build_override_helper(a.layers, a.out), indent=1))
     elif a.cmd == 'presets':
         from .presets import PRESETS
+        notes = {'full': 'widest still camera', 'push': 'slow zoom in', 'pull': 'slow zoom out',
+                 'panL': 'camera moves left', 'panR': 'camera moves right', 'hold': 'almost still, slight drift',
+                 'pushL': 'zoom in, camera moves left', 'pushR': 'zoom in, camera moves right'}
         for k, v in PRESETS.items():
-            print(f'{k:6s} scale {v[0]:.2f}->{v[1]:.2f}  x {v[2]:+.3f}->{v[3]:+.3f}')
+            print(f'{k:6s} {notes.get(k, ""):28s} scale {v[0]:.2f}->{v[1]:.2f}  x {v[2]:+.3f}->{v[3]:+.3f}')
+        print('scale: nominal visible width as a fraction of the picture width (framing and the 16:9 frame may '
+              'limit it); x: nominal horizontal offset from centre, as a fraction of the width. Set "preset" per shot '
+              'in shots.json, or omit it (or use null) to choose from the picture; in a CSV plan, leave the preset '
+              'cell empty.')
     return 0
 
 

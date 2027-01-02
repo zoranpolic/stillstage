@@ -142,7 +142,7 @@ def render_plan(plan, out=None, crf=16, preset='veryfast'):
     out_w = out_h * 16 // 9
     cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{out_w}x{out_h}',
            '-r', str(plan['fps']), '-i', '-', '-c:v', 'libx264', '-preset', preset, '-crf', str(crf),
-           '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out]
+           '-pix_fmt', 'yuv420p', '-vf', 'setsar=1', '-movflags', '+faststart', out]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     try:
         for fr in frames(plan):

@@ -2,6 +2,16 @@
 import os, shutil, subprocess, hashlib, importlib
 
 
+def validate_resolution(res):
+    """Keep requested geometry; reject dimensions incompatible with yuv420p."""
+    if type(res) is not int or res < 2:
+        raise ValueError('resolution must be an integer height >=2 with even coded width and height')
+    width = res * 16 // 9
+    if res % 2 or width % 2:
+        raise ValueError(f'resolution {res} produces {width}x{res}; coded width and height must both be even (no automatic rounding)')
+    return res
+
+
 class ToolMissing(RuntimeError):
     pass
 

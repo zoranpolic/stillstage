@@ -173,8 +173,8 @@ def watch(spec_path, output=None, *, res=540, backend='local', poll=1., debounce
         raise ValueError('storyboard_builder requires storyboard=True')
     if not 0 < poll < 60 or not 0 <= debounce < 60:
         raise ValueError('poll must be in (0,60); debounce in [0,60)')
-    if isinstance(res, bool) or not isinstance(res, int) or res < 2 or res % 2:
-        raise ValueError('res must be a positive even integer')
+    from .util import validate_resolution
+    res = validate_resolution(res)
     spec_path = Path(spec_path).resolve()
     output = Path(output).resolve() if output else spec_path.parent / (spec_path.stem + '-preview')
     if font_path is not None:

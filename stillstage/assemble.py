@@ -18,7 +18,7 @@ def title_card(text, frames, out_png, out_mp4, fps=24, res=1080, font_path=None,
         d.text((RW // 2, RH // 2 + (li - (len(lines) - 1) / 2) * RH * 0.16), ln, fill=fg, font=f, anchor='mm')
     im.save(out_png)
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-loop', '1', '-i', out_png, '-frames:v', str(frames), '-r', str(fps),
-                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', out_mp4], check=True)
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-vf', 'setsar=1', out_mp4], check=True)
     return out_mp4
 
 
@@ -178,7 +178,7 @@ def join_exact(parts, out, fps=24, res=1080, transitions=None, encode_preset=Non
     fsz = RW * RH * 3 // 2
     # encoder_cmd: a whole ffmpeg command reading yuv420p frames on stdin (drafts pipe straight into finish).
     enc = subprocess.Popen(encoder_cmd or ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{RW}x{RH}', '-r', str(fps),
-                            '-i', '-', '-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '12'] if encode_preset else JOIN_X264), '-pix_fmt', 'yuv420p', out], stdin=subprocess.PIPE)
+                            '-i', '-', '-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '12'] if encode_preset else JOIN_X264), '-pix_fmt', 'yuv420p', '-vf', 'setsar=1', out], stdin=subprocess.PIPE)
     previous, written, done = None, 0, False
     # Decoders run ahead of the encoder (up to JOIN_LOOKAHEAD shots, JOIN_QUEUE_FRAMES frames each), so the
     # per-shot ffmpeg start-up and decode overlap the encode instead of adding up shot after shot.
@@ -385,7 +385,13 @@ def finish_command(video_input, out, total, captions, workdir, fps=24, res=1080,
         filt.append(f"[{last}][{k + 1}:v]overlay=0:0:enable='between(n,{c['start']},{min(c['end'], total) - 1})'[v{k}]")
         last = f'v{k}'
     cmd = ['ffmpeg', '-v', 'error', '-y'] + inputs + (['-i', audio] if audio else [])
-    cmd += ['-filter_complex', ';'.join(filt), '-map', f'[{last}]'] if filt else ['-map', '0:v']
+    # The low-level input may have dimensions different from res. Set SAR on
+    # the actual final link instead of guessing its display ratio from res.
+    if filt:
+        filt.append(f'[{last}]setsar=1[square_pixels]')
+        cmd += ['-filter_complex', ';'.join(filt), '-map', '[square_pixels]']
+    else:
+        cmd += ['-vf', 'setsar=1', '-map', '0:v']
     if audio:
         cmd += ['-map', f'{len(caps) + 1}:a', '-af', 'apad', '-t', f'{total / fps:.6f}', '-c:a', 'aac', '-b:a', '256k']
     cmd += ['-c:v', 'libx264', *( ['-preset', encode_preset, '-crf', '14' if crf is None else str(crf)] if encode_preset else

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stillstage"
-version = "0.8.1"
+version = "0.8.2"
 description = "Turn still pictures and a shot list into a moving, captioned first cut: cutout motion, camera moves, lip-sync to vocals, frame-exact assembly and automatic checks."
 readme = "README.md"
 license = "GPL-3.0-or-later"

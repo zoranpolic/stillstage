@@ -129,7 +129,20 @@ def plan_dir(directory, output_path, fps=24, *, seconds=4.0, total=None, overwri
     images = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
                      and not p.name.startswith('.')), key=lambda p: p.name.casefold())
     if not images:
-        raise ValueError(f'no still images ({", ".join(sorted(IMAGE_SUFFIXES))}) in {folder}')
+        heic = any(p.suffix.lower() in ('.heic', '.heif') for p in folder.iterdir())
+        hint = '; HEIC photos are not read: export them as JPEG or PNG first' if heic else ''
+        raise ValueError(f'no still images ({", ".join(sorted(IMAGE_SUFFIXES))}) in {folder}{hint}')
+    from PIL import Image, UnidentifiedImageError
+    unreadable = []
+    for path in images:   # one clear line naming every unreadable file, instead of a traceback mid-render
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+            unreadable.append(path.name)
+    if unreadable:
+        raise ValueError(f'cannot read {len(unreadable)} image file(s) in {folder}: {", ".join(unreadable)}; '
+                         'fix or remove them')
     if total is None and music is not None:
         with wave.open(str(music)) as w:
             total = w.getnframes() / w.getframerate()

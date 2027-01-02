@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.2
+
+First-run polish and safer output files. With default settings the pictures in a rendered movie are unchanged from 0.8.1; movie files now carry an explicit square-pixel tag.
+
+- Output movies declare square pixels (SAR 1:1), set after the final frame size is known, so editors and strict
+  tools read them correctly at any resolution. Pictures are unchanged; existing movies are not rewritten, but
+  re-rendered files differ in their metadata bytes. See `docs/video-metadata.md`.
+- `stillstage cut` ends with a one-line summary and the review-sheet path on stderr; the full JSON report stays
+  on stdout.
+- `stillstage presets` says what each camera preset does and how to set one in a shot list.
+- `quick` stops with one clear line naming any unreadable image in the folder, and explains that HEIC photos
+  need exporting as JPEG or PNG.
+- An output resolution the encoder cannot use (for example an odd `--res 721`) is refused at once with one clear
+  message, before any picture is prepared, instead of failing partway through the cut. See `docs/resolution.md`.
+- `stillstage --version` prints the installed version. `doctor` now tells users who installed from GitHub how to add the cutout tools to that installation, as well as the source-checkout command.
+
 ## 0.8.1
 
 A reveal map for authoring motion limits.

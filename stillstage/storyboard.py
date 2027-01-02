@@ -139,12 +139,12 @@ def render_clip(shot, out, fps=24, res=540):
         compose(shot['after_still'], res).save(tail, compress_level=1)
         fc = (f'[0:v]{video},{contain_filter(res)}[a];'
               f'[1:v]setsar=1,format=yuv420p,loop=loop={max(0, n - cf - 1)}:size=1:start=0,fps={fps},'
-              f'trim=end_frame={n - cf},setpts=PTS-STARTPTS[t];[a][t]concat=n=2:v=1[o]')
+              f'trim=end_frame={n - cf},setpts=PTS-STARTPTS[t];[a][t]concat=n=2:v=1,setsar=1[o]')
         cmd = ['ffmpeg', '-v', 'error', '-y', '-i', shot['src'], '-framerate', str(fps), '-i', tail,
                '-filter_complex', fc, '-map', '[o]']
     else:
         cmd = ['ffmpeg', '-v', 'error', '-y', '-i', shot['src'], '-filter_complex',
-               f'[0:v]{video},{contain_filter(res)},tpad=stop_mode=clone:stop={n - cf}[o]', '-map', '[o]']
+               f'[0:v]{video},{contain_filter(res)},tpad=stop_mode=clone:stop={n - cf},setsar=1[o]', '-map', '[o]']
     subprocess.run(cmd + ['-frames:v', str(n), '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20',
                           '-pix_fmt', 'yuv420p', out], check=True)
     return out
@@ -167,7 +167,7 @@ class StoryboardBackend:
         n = int(shot['frames'])
         # decoded and converted once, then repeated by the loop filter (-loop 1 would re-read it every frame)
         cmd = ['ffmpeg', '-v', 'error', '-y', '-framerate', str(fps), '-i', frame,
-               '-frames:v', str(n), '-an', '-vf', f'setsar=1,format=yuv420p,loop=loop={n - 1}:size=1:start=0',
+               '-frames:v', str(n), '-an', '-vf', f'setsar=1,format=yuv420p,loop=loop={n - 1}:size=1:start=0,setsar=1',
                '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-tune', 'stillimage', '-crf', '20', path]
         subprocess.run(cmd, check=True)
         return path

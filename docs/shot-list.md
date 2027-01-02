@@ -31,7 +31,7 @@ Paths are relative to the shot-list file. Caption `start`/`end` are frames on th
 | `clip` | first `clip_seconds` of a video, then `after_still` (or the last frame) held to exactly `frames` |
 | `rig` | a layered character rig whose mouth follows a poses track, placed on a background plate (see [rigs](rigs.md#rigs)) |
 
-**Camera presets** (`stillstage presets`): `push`, `pull`, `panL`, `panR`, `pushL`, `pushR`, `hold`.
+**Camera presets** (`stillstage presets`): `full`, `push`, `pull`, `panL`, `panR`, `pushL`, `pushR`, `hold`.
 
 Omit `preset` (or use JSON `null`) to choose from the prepared composition. A single compact
 component near the center gets `push`; an off-center compact component pans toward the larger

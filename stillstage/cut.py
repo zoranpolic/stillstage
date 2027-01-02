@@ -208,7 +208,8 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         raise ValueError('storyboard is its own mode: no --draft, --changed, backend, renderer or resolution options')
     if draft and (res not in (None, 540) or renderer not in (None, 'fast2d') or backend != 'local'):
         raise ValueError('draft requires local fast2d at540p')
-    res = (540 if draft or storyboard else 1080) if res is None else res
+    from .util import validate_resolution
+    res = validate_resolution((540 if draft or storyboard else 1080) if res is None else res)
     renderer = 'storyboard' if storyboard else (renderer or 'fast2d')
     light = draft or storyboard   # lighter encode settings
     if light:
