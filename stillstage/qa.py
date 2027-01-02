@@ -155,44 +155,78 @@ def _write_smear_memo(path, row):
             pass
 
 
-def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
-    """Score every still shot; write marked JPGs for flagged ones. Returns the report dict."""
+def smear_row(i, s, c, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
+    """One still shot's smear row (the scan smearscan runs per shot), usable as soon as its clip exists."""
+    return _measured_smear_row(i, s, c, out_dir, threshold, samples)[0]
+
+
+def _measured_smear_row(i, s, c, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
+    """(row, complete): complete only for a validated memo or a scan that measured every requested sample
+    with a finite score; never inferred from an unflagged or zero row."""
     import cv2
     os.makedirs(out_dir, exist_ok=True)
-    def one(i, s, c):
-        qa_started = time.perf_counter()
-        memo_path = _smear_memo_path(s, c, threshold, samples)
-        kept = _read_smear_memo(memo_path, s['name'], threshold, samples)
-        if kept is not None:
-            return dict(kept, qa_s=time.perf_counter() - qa_started, reused=True)
-        src = cv2.imread(s['src'])
-        complete = src is not None   # only a scan that measured every requested sample may be kept
-        worst = (0.0, None, None, None)
-        grabbed = _frames(c, [int(s['frames'] * q) for q in samples])
-        for q in samples:
-            f = grabbed.get(int(s['frames'] * q))
-            if f is None:
-                complete = False
-                continue
-            pct, bad = smear_score(src, f)
-            if not (isinstance(pct, (int, float)) and not isinstance(pct, bool) and np.isfinite(pct)):
-                complete = False
-                continue
-            if pct > worst[0]:
-                worst = (pct, q, f, bad)
-        row = {'shot': s['name'], 'smear_pct': round(worst[0], 2), 'at': worst[1], 'flag': worst[0] > threshold}
-        if row['flag']:
-            f, bad, B = worst[2].copy(), worst[3], 32
-            for y, x in zip(*np.nonzero(bad)):
-                cv2.rectangle(f, (int(x) * B, int(y) * B), (int(x) * B + B, int(y) * B + B), (0, 0, 255), 2)
-            row['image'] = os.path.join(out_dir, f'{i:03d}-{s["name"]}.jpg')
-            cv2.imwrite(row['image'], cv2.resize(f, (960, 540)))
-        if not row['flag'] and complete and memo_path and \
-                _smear_memo_path(s, c, threshold, samples) == memo_path:   # inputs unchanged during the scan
-            _write_smear_memo(memo_path, row)
-        row['qa_s'] = time.perf_counter() - qa_started
-        return row
+    qa_started = time.perf_counter()
+    memo_path = _smear_memo_path(s, c, threshold, samples)
+    kept = _read_smear_memo(memo_path, s['name'], threshold, samples)
+    if kept is not None:
+        return dict(kept, qa_s=time.perf_counter() - qa_started, reused=True), True
+    src = cv2.imread(s['src'])
+    complete = src is not None   # only a scan that measured every requested sample may be kept
+    worst = (0.0, None, None, None)
+    grabbed = _frames(c, [int(s['frames'] * q) for q in samples])
+    for q in samples:
+        f = grabbed.get(int(s['frames'] * q))
+        if f is None:
+            complete = False
+            continue
+        pct, bad = smear_score(src, f)
+        if not (isinstance(pct, (int, float)) and not isinstance(pct, bool) and np.isfinite(pct)):
+            complete = False
+            continue
+        if pct > worst[0]:
+            worst = (pct, q, f, bad)
+    row = {'shot': s['name'], 'smear_pct': round(worst[0], 2), 'at': worst[1], 'flag': worst[0] > threshold}
+    if row['flag']:
+        f, bad, B = worst[2].copy(), worst[3], 32
+        for y, x in zip(*np.nonzero(bad)):
+            cv2.rectangle(f, (int(x) * B, int(y) * B), (int(x) * B + B, int(y) * B + B), (0, 0, 255), 2)
+        row['image'] = os.path.join(out_dir, f'{i:03d}-{s["name"]}.jpg')
+        cv2.imwrite(row['image'], cv2.resize(f, (960, 540)))
+    if not row['flag'] and complete and memo_path and \
+            _smear_memo_path(s, c, threshold, samples) == memo_path:   # inputs unchanged during the scan
+        _write_smear_memo(memo_path, row)
+    row['qa_s'] = time.perf_counter() - qa_started
+    return row, complete
 
+
+def smear_row_bound(i, s, c, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75)):
+    """smear_row plus the content key it was measured against: (key, row), or None when the scan was not
+    complete (a missing or non-finite sample), or the clip, its source or anything else in the key could
+    not be pinned or changed while it was being scanned."""
+    before = _smear_memo_path(s, c, threshold, samples)
+    if before is None:
+        return None
+    row, complete = _measured_smear_row(i, s, c, out_dir, threshold, samples)
+    if not complete:   # a missing or non-finite sample: the ordinary scan runs later instead
+        return None
+    return (before, row) if _smear_memo_path(s, c, threshold, samples) == before else None
+
+
+def smearscan(shots, clips, out_dir, threshold=0.6, samples=(0.25, 0.5, 0.75), precomputed=None):
+    """Score every still shot; write marked JPGs for flagged ones. Returns the report dict.
+
+    precomputed: {index: (key, row)} from smear_row_bound calls made while rendering. A row is used only
+    when the content key computed now, with these settings, is the one it was measured against (same clip
+    and source bytes, frames, threshold, samples, code and decoder); any other shot is scanned here."""
+    precomputed = precomputed or {}
+    def one(i, s, c):
+        kept = precomputed.get(i)
+        if kept is not None:
+            now = _smear_memo_path(s, c, threshold, samples)
+            if now is not None and now == kept[0]:
+                return kept[1]
+        return smear_row(i, s, c, out_dir, threshold, samples)
+    os.makedirs(out_dir, exist_ok=True)
     from concurrent.futures import ThreadPoolExecutor
     jobs = [(i, s, c) for i, (s, c) in enumerate(zip(shots, clips)) if s.get('kind', 'still') == 'still' and c]
     # Each scan waits on its own ffmpeg frame grab; the renders are done by now, so use every core.
@@ -209,7 +243,7 @@ REVEALED_PCT = 1.0       # above this, idle motion is damped (MOTION_SCALES) unt
 MOTION_SCALES = (0.6, 0.35)
 
 
-def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_patch=4, want_mask=False):
+def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_patch=4, want_mask=False, reveal_policy=None):
     """Where the filled plate would be seen, checked before any encode. Returns a dict:
 
     through_pct: percent of the frame where fill shows THROUGH a covering (translucent) figure. Used as an
@@ -221,10 +255,36 @@ def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_pa
 
     The rest frame and the frame of largest actor displacement are each drawn twice, over the filled plate
     and over the untouched source; patches where the two differ are fill the viewer sees. Thin edge halos
-    are removed by a `solid`-pixel erosion and only patches of >= min_patch blocks count."""
+    are removed by a `solid`-pixel erosion and only patches of >= min_patch blocks count.
+
+    Explicit reveal_policy additionally measures every frame using this same
+    render/diff/coverage path. trajectory_* retains the existing block metric;
+    critical_revealed_pct uses raw revealed pixels inside each visible manual
+    rectangle (floor/ceil raster bounds), without erosion or block filtering.
+    Raw critical through and visible-fill maxima are also reported independently,
+    each with its own frame/region witness. critical_frame/critical_region refer
+    only to the revealed maximum; ties retain the earliest frame/region order.
+    Any critical through pixels exceed policy (strict zero allowance); revealed
+    pixels use the explicit budget. Unknown ownership, partial coverage or no
+    visible active region stays unknown.
+    Original global metrics retain their two-frame sampling. on_exceeded does not
+    execute an action here. Source-byte verification belongs to the caller;
+    policy validation/mapping perform no source-file IO."""
     import cv2
     from . import fast2d
     result = {'through_pct': 0.0, 'revealed_pct': 0.0, 'frame': None}
+    policy = None
+    if reveal_policy is not None:
+        import math
+        from .caption_protection import mapped_regions
+        from .reveal_policy import validate
+        policy = validate(reveal_policy, [plan['W'], plan['H']])
+        budget = policy['max_critical_revealed_pct']
+        result.update(critical_revealed_pct=None, critical_frame=None, reveal_status='unknown',
+                      trajectory_through_pct=0.0, trajectory_revealed_pct=0.0,
+                      critical_through_pct=None, critical_visible_fill_pct=None,
+                      critical_through_frame=None, critical_through_region=None,
+                      critical_visible_fill_frame=None, critical_visible_fill_region=None)
     if not plan.get('actors') or not plan.get('motion'):
         return result
     n = len(plan['camera'])
@@ -238,17 +298,70 @@ def show_through(plan, source, B=32, diff=20.0, solid=9, block_fill=0.25, min_pa
         return round(float(100 * np.isin(lab, [j for j in range(1, k) if st[j, 4] >= min_patch]).mean()), 2)
 
     best_key = (-1.0, -1.0)
-    for f in sorted({0, int(np.argmax(disp))}):
+    sampled = {0, int(np.argmax(disp))}
+    critical, critical_frame, critical_region = -1., None, None
+    critical_through = critical_visible = 0.
+    through_frame = through_region = visible_frame = visible_region = None
+    unknown = policy is not None and (policy.get('coverage') != 'complete' or not policy['regions'])
+    policy_checked = set()
+    for f in (range(n) if policy is not None else sorted(sampled)):
         one = dict(plan, camera=[plan['camera'][f]], motion=[[m[f]] for m in plan['motion']])
-        a = next(fast2d.frames(one)).astype(np.float32)
-        b = next(fast2d.frames(dict(one, plate=source))).astype(np.float32)
+        try:
+            a = next(fast2d.frames(one)).astype(np.float32)
+            b = next(fast2d.frames(dict(one, plate=source))).astype(np.float32)
+            coverage = fast2d.coverage(one, 0)
+            if policy is not None and (a.ndim != 3 or a.shape[2] != 3 or a.shape != b.shape or
+                    coverage.shape != a.shape[:2] or not np.isfinite(a).all() or
+                    not np.isfinite(b).all() or not np.isfinite(coverage).all()):
+                raise ValueError('incomplete/nonfinite policy pixels')
+        except (StopIteration, ValueError, TypeError, AttributeError, IndexError):
+            if policy is None:
+                raise
+            unknown = True
+            continue
         differs = np.abs(a - b).mean(axis=2) > diff
-        covered = fast2d.coverage(one, 0) > 0.02
+        covered = coverage > 0.02
         through, revealed = patch_pct(differs & covered), patch_pct(differs & ~covered)
-        result['through_pct'] = max(result['through_pct'], through)
-        result['revealed_pct'] = max(result['revealed_pct'], revealed)
-        if (through, revealed) > best_key:
-            best_key, result['frame'] = (through, revealed), f
-            if want_mask:
-                result['mask'] = cv2.erode(differs.astype(np.uint8), np.ones((solid, solid), np.uint8)) > 0
+        if policy is not None:
+            result['trajectory_through_pct'] = max(result['trajectory_through_pct'], through)
+            result['trajectory_revealed_pct'] = max(result['trajectory_revealed_pct'], revealed)
+        if f in sampled:
+            result['through_pct'] = max(result['through_pct'], through)
+            result['revealed_pct'] = max(result['revealed_pct'], revealed)
+            if (through, revealed) > best_key:
+                best_key, result['frame'] = (through, revealed), f
+                if want_mask:
+                    result['mask'] = cv2.erode(differs.astype(np.uint8), np.ones((solid, solid), np.uint8)) > 0
+        if policy is not None:
+            boxes, missing = mapped_regions(policy, plan, f, a.shape[0])
+            unknown = unknown or bool(missing)
+            raw_revealed = differs & ~covered
+            for region_id, rect in boxes:
+                x0,y0,x1,y1 = rect
+                left,top = max(0, math.floor(x0)),max(0, math.floor(y0))
+                right,bottom = min(a.shape[1], math.ceil(x1)),min(a.shape[0], math.ceil(y1))
+                if right <= left or bottom <= top:
+                    unknown = True
+                    continue
+                policy_checked.add(region_id)
+                fraction = float(100 * raw_revealed[top:bottom,left:right].mean())
+                through_fraction = float(100 * (differs & covered)[top:bottom,left:right].mean())
+                visible_fraction = float(100 * differs[top:bottom,left:right].mean())
+                if through_fraction > critical_through:
+                    critical_through, through_frame, through_region = through_fraction, f, region_id
+                if visible_fraction > critical_visible:
+                    critical_visible, visible_frame, visible_region = visible_fraction, f, region_id
+                if fraction > critical:
+                    critical,critical_frame,critical_region = fraction,f,region_id
+    if policy is not None:
+        # Inactive windows are excluded; no visible active protection proves nothing.
+        if not unknown and critical >= 0:
+            reasons = ([] if critical <= budget else ['critical_reveal_budget']) + ([] if critical_through == 0 else ['critical_show_through'])
+            result.update(critical_revealed_pct=critical, critical_through_pct=critical_through,
+                          critical_visible_fill_pct=critical_visible, critical_frame=critical_frame,
+                          critical_through_frame=through_frame, critical_through_region=through_region,
+                          critical_visible_fill_frame=visible_frame, critical_visible_fill_region=visible_region,
+                          critical_region=critical_region,
+                          reveal_status='exceeded' if reasons else 'clear', reveal_reasons=reasons)
+        result['critical_checked_regions'] = sorted(policy_checked)
     return result

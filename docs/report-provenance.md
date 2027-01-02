@@ -1,0 +1,7 @@
+# Report provenance
+
+`report.json` includes advisory `provenance` metadata. `spec.sha256` identifies the complete bytes actually parsed, before path normalization or a shot limit; it is not a later hash of an edited file. `code` snapshots SHA-256 for the package's recursive on-disk Python source before work and after metadata collection. A change or unavailable identity is reported explicitly. This identifies observed source bytes, not loaded Python objects, external dependencies, a git release or a release-quality approval.
+
+`alpha_cache.directory` records the effective configured local cache directory. Counts inspect only regular published filename/stat entries at the root (`64hex.npz`), `fill/` (`64hex.npz`) and `gate/` (`16hex.json`). They do not open arrays, JSON entries, weights or model sessions. Missing directories are marked absent; read errors, symlink subdirectories and a bounded scan limit produce partial/unknown metadata. Concurrent changes can alter the snapshot. Counts are neither cache-hit statistics nor prediction/inference counts, and a directory's existence does not establish that this cut used a model.
+
+Source scans are confined to the package and bounded by file/name/byte limits; cache scans have a shared name limit. Metadata errors are advisory and do not change finishing arguments or fail a finished cut. Collection is included in existing `matting_metadata_s` and the cut's processing timer; no new media-processing stage is introduced.

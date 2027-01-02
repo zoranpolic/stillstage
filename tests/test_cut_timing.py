@@ -36,7 +36,8 @@ def test_total_includes_sheets_metadata_but_explicitly_excludes_report_write(tmp
  saved=json.loads((tmp_path/'out/report.json').read_text())
  assert report['total_s']==saved['total_s']==14
  assert report['minutes_per_film_minute']==14
- assert {k:report['stage_timings'][k] for k in ('caption_sheet_s','matting_metadata_s','review_sheet_s')}=={'caption_sheet_s':7,'matting_metadata_s':2,'review_sheet_s':5}
+ assert {k:report['stage_timings'][k] for k in ('caption_sheet_s','matting_metadata_s','review_sheet_s')}=={'caption_sheet_s':7,'matting_metadata_s':2,'review_sheet_s':0}
+ assert report['stage_timings']['review_sheet_build_s']==5   # built while the join ran, still inside total_s
  assert 'excludes final report JSON' in report['timing_scope']['total_s']
  assert qa_calls==['clock','edges']
  if sheet_failure:assert report['caption_sheet'] is report['review_sheet'] is None

@@ -81,6 +81,45 @@ def sha16_str(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def _apply_reveal_policy(decision, policy, scale, measure):
+    """Opt-in orchestration only. Every candidate is measured, never extrapolated."""
+    result = dict(decision)
+    report = {'status':'not_evaluated_original_fallback', 'original_scale':scale, 'attempts':[],
+              'threshold':policy['max_critical_revealed_pct'], 'on_exceeded':policy['on_exceeded'],
+              'critical_through_limit_pct':0.0,
+              'motion_reduced':False, 'action_equivalent':False, 'selected_scale':None if decision['fallback'] else scale,
+              'action_not_performed_as_requested':False}
+    if decision['fallback']:
+        return result, scale, report
+    candidates = [scale] + ([x for x in qa.MOTION_SCALES if x < scale] if policy['on_exceeded']=='safe_original' else [])
+    for candidate in candidates:
+        try:
+            observation = measure(candidate)
+            if not isinstance(observation,dict):raise ValueError('measurement must be a record')
+            json.dumps(observation,allow_nan=False)
+        except Exception as error:
+            observation = {'reveal_status':'unknown','error_type':type(error).__name__}
+        report['attempts'].append({'scale':candidate,'measurement':observation})
+        through = observation.get('trajectory_through_pct')
+        if _finite(through,0,100) and through > qa.SHOW_THROUGH_PCT:
+            result['fallback']=True;result['reasons']=list(result.get('reasons',[]))+['show_through']
+            report['status']='original_through_gate';break
+        metric = observation.get('critical_revealed_pct')
+        critical_through = observation.get('critical_through_pct')
+        known = (_finite(through,0,100) and _finite(metric,0,100) and
+                 _finite(critical_through,0,100) and observation.get('reveal_status') in ('clear','exceeded'))
+        if known and observation['reveal_status']=='clear' and critical_through == 0 and metric <= policy['max_critical_revealed_pct']:
+            scale=candidate;report['status']='satisfied';break
+        report['status']='exceeded' if known else 'unknown'
+        if policy['on_exceeded']=='report':break
+    if report['status'] in ('exceeded','unknown') and policy['on_exceeded']=='safe_original':
+        result['fallback']=True;result['reasons']=list(result.get('reasons',[]))+['protected_reveal_'+report['status']]
+    report['selected_scale']=None if result['fallback'] else scale
+    report['motion_reduced']=bool(result['fallback'] or scale != report['original_scale'])
+    report['action_not_performed_as_requested']=report['motion_reduced']
+    return result, scale, report
+
+
 DEFAULT_WORKERS = min(6, os.cpu_count() or 1)   # prep threads share one model set, so 6 fit in ~6 GB
 
 
@@ -260,6 +299,12 @@ class LocalBackend:
 
     def _render_one(self, i, shot, directory, out_dir, fps, res, force=False, smear=False):
         render_started = time.perf_counter()
+        policy = shot.get('reveal_policy')
+        if policy is not None:
+            if shot.get('safe','auto') is False:
+                raise ValueError('reveal_policy conflicts with safe=False')
+            if not isinstance(policy,dict) or not _finite(policy.get('max_critical_revealed_pct'),0,100) or policy.get('on_exceeded') not in ('safe_original','report'):
+                raise ValueError('invalid reveal_policy threshold/action')
         with open(os.path.join(directory, 'scene.json')) as fh:
             scene = json.load(fh)
         stats = scene.get('alpha_stats', scene.get('risk'))
@@ -267,7 +312,7 @@ class LocalBackend:
         through, motion_scale = None, 1.0
         gate_file, gate_failed, gate_reused, gate_memo_error = None, False, False, None
         shared_file = None
-        if not decision['fallback'] and shot.get('safe', 'auto') == 'auto' and scene.get('actors'):
+        if policy is None and not decision['fallback'] and shot.get('safe', 'auto') == 'auto' and scene.get('actors'):
             # The gate is a pure function of its inputs, so its result is kept beside the layers under a
             # key of every input it reads; unchanged shots then skip about a second of pixel comparison.
             try:
@@ -329,6 +374,53 @@ class LocalBackend:
                                            or gate_memo_error)
                     except OSError as exc:
                         gate_memo_error = f'{type(exc).__name__}: {exc}'
+        measured_evidence = {}
+        def reveal_body(value):
+            return hashlib.sha256(json.dumps({key:value.get(key, 'cubic' if key=='interp' else None)
+                    for key in ('W','H','res','fps','frames','camera','motion','actors','plate','interp')},
+                    sort_keys=True,allow_nan=False).encode()).hexdigest()
+        if policy is not None:
+            from .caption_bindings import read_regular
+            def reveal_files(value):
+                paths = [os.path.join(directory,'scene.json'), scene.get('source') or shot['src'],
+                         shot['src'], value['plate']] + [a['png'] for a in value['actors']]
+                return {str(path):read_regular(path)[1] for path in paths}
+            def measure(candidate):
+                probe = motion.build_plan(scene,directory,shot['frames'],os.devnull,shot.get('preset'),fps,res,candidate)
+                if getattr(self,'draft',False) and self.renderer=='fast2d':probe['interp']='linear'
+                before_files=reveal_files(probe)
+                before_body=json.loads(json.dumps(reveal_body(probe),allow_nan=False))
+                actual_source=scene.get('source') or shot['src']
+                from .caption_bindings import read_regular
+                def full_source(path):
+                    return read_regular(path)[1]
+                before_source=full_source(actual_source)
+                if before_source != policy.get('source_sha256','').lower():
+                    raise ValueError('reveal source binding changed')
+                prepared = None
+                if any(isinstance(row.get('owner'),dict) for row in policy.get('regions',[])):
+                    from .caption_bindings import prepared_identity
+                    prepared=prepared_identity(policy,probe)
+                    if prepared is None:raise ValueError('prepared reveal ownership unknown')
+                    probe['_caption_prepared_identity']=prepared
+                observation=qa.show_through(probe,scene.get('source') or shot['src'],reveal_policy=policy)
+                if full_source(actual_source)!=before_source or full_source(shot['src'])!=before_source:raise ValueError('reveal source changed during measurement')
+                if prepared is not None and prepared_identity(policy,probe)!=prepared:
+                    raise ValueError('prepared reveal input changed during measurement')
+                if reveal_files(probe)!=before_files or reveal_body(probe)!=before_body:
+                    raise RuntimeError('reveal inputs changed during measurement')
+                measured_evidence[candidate]={'files':before_files,'body':before_body}
+                return observation
+            decision,motion_scale,policy_report=_apply_reveal_policy(decision,policy,motion_scale,measure)
+            decision['reveal_policy']=policy_report
+            if policy_report['attempts']:
+                measured=policy_report['attempts'][-1]['measurement']
+                if _finite(measured.get('through_pct'),0,100):
+                    legacy_undamped=(through or {}).get('undamped_revealed_pct')
+                    through=dict(measured)
+                    if _finite(measured.get('trajectory_through_pct'),0,100):
+                        through['through_pct']=max(through['through_pct'],measured['trajectory_through_pct'])
+                    if legacy_undamped is not None:through['undamped_revealed_pct']=legacy_undamped
         decision['show_through'] = through
         decision['motion_scale'] = motion_scale if not decision['fallback'] else None
         used = directory
@@ -355,6 +447,17 @@ class LocalBackend:
             plan['encode_profile'] = 'draft-ultrafast'
             if self.renderer == 'fast2d':
                 plan['interp'] = 'linear'   # ~40% faster warps; ~40 dB from cubic, not visible at draft size
+        if policy is not None:
+            plan['reveal_policy']={'record':policy,'selected_scale':None if decision['fallback'] else scale}
+        def verify_reveal_evidence():
+            if policy is None or decision['fallback']:return
+            evidence=measured_evidence.get(scale)
+            if evidence is None:
+                if policy_report['status']=='satisfied':raise RuntimeError('reveal pass lacks render evidence')
+                return
+            if reveal_body(plan)!=evidence['body'] or reveal_files(plan)!=evidence['files']:
+                raise RuntimeError('measured reveal render inputs changed; no cache proof published')
+        verify_reveal_evidence()
         def cache_identity(strong=False, h=sha16):
             base = sha16_str({'plan': plan, 'scene': h(os.path.join(used, 'scene.json')),
                 'plate': h(plan['plate']),
@@ -401,10 +504,13 @@ class LocalBackend:
             motion.render_shot(used, shot['frames'], output, shot.get('preset'), fps, res, self.blender, **extra)
             if cache_identity(strong=True) != strong_stamp:
                 raise RuntimeError('render inputs changed during rendering; no cache proof published')
+            verify_reveal_evidence()
             temporary = receipt + '.tmp-' + uuid.uuid4().hex
             with open(temporary, 'w') as fh:
                 json.dump({'stamp': strong_stamp, 'video': sha16(output)}, fh)
             os.replace(temporary, receipt)
+        if cache_hit:
+            verify_reveal_evidence()
         with self._timing_lock:
             timing = self.timings.setdefault(i, {})
             timing['render_s'] = timing.get('render_s', 0.0) + time.perf_counter() - render_started
@@ -422,7 +528,7 @@ class LocalBackend:
     def _safe_identity(self, shot, directory, fps, res):
         with open(os.path.join(directory, 'scene.json')) as stream:
             scene = json.load(stream)
-        return sha16_str({'source': sha16(shot['src']), 'overrides': shot.get('overrides'),
+        identity = {'source': sha16(shot['src']), 'overrides': shot.get('overrides'),
             'frames': shot['frames'], 'preset': shot.get('preset'), 'safe': shot.get('safe','auto'),
             'fps': fps, 'res': res, 'renderer': self.renderer,
             'encode_profile': 'draft-ultrafast' if getattr(self, 'draft', False) else 'normal',
@@ -432,7 +538,10 @@ class LocalBackend:
                 ('renderer',motion.renderer_file(self.renderer))]},
             'scene':sha16(os.path.join(directory,'scene.json')),
             'plate':sha16(os.path.join(directory,'plate.png')),
-            'actors':{a['png']:sha16(a['png']) for a in scene.get('actors',[])}})
+            'actors':{a['png']:sha16(a['png']) for a in scene.get('actors',[])}}
+        if shot.get('reveal_policy') is not None:
+            identity['reveal_policy'] = shot['reveal_policy']
+        return sha16_str(identity)
 
     def _safe_receipt(self, i, shot, out_dir):
         return os.path.join(out_dir,'clips',f'{i:03d}-{shot["name"]}.safe-outcome.json')
@@ -471,6 +580,9 @@ class LocalBackend:
                 results[i] = result
                 completed.add(i)
             progress.tick('rendered')
+            rendered = getattr(self, 'rendered_callback', None)
+            if rendered is not None:
+                rendered(i, result)   # a finished clip, e.g. for its smear scan while other shots render
         # Group workers render their dependants immediately. Sharing the same
         # pool bounds total prep/render tasks to workers, including model use.
         self._prepared_callback = one

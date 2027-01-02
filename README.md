@@ -54,6 +54,10 @@ The walkthrough's five-minute estimate covers setup after dependencies are insta
 - [Rigs and rough lip-sync](docs/rigs.md)
 - [Caption fonts and the font coverage report](docs/font-coverage-report.md)
 - [Checks, caption placement and visual safety](docs/checks-and-safety.md)
+- [Protecting marked hands and props from captions](docs/caption-protection.md), with the [caption-zones helper](docs/caption-zones.md)
+- [Protecting marked structure from filled-in background](docs/reveal-policy.md)
+- [Checking talking-shot timing against the vocal](docs/talking-sync.md)
+- [Report provenance](docs/report-provenance.md)
 - [Drafts](docs/draft.md) and [talking shots in a cut](docs/talking-cut.md)
 - [Custom render backends](docs/rendering.md)
 

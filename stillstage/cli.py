@@ -100,8 +100,41 @@ def main(argv=None):
     o = sub.add_parser('overrides', help='prepared layers -> offline numbered override helper')
     o.add_argument('layers'); o.add_argument('out')
 
+    sync = sub.add_parser('talking-sync', help='advisory pose-window activity versus explicitly supplied film-aligned vocals')
+    sync.add_argument('cut_dir')
+    sync.add_argument('--spec', required=True, help='exact original shot-list bytes matching report provenance')
+    sync.add_argument('--vocals', required=True, help='explicit WAV; sample zero is assumed film zero, including title')
+
+    zones = sub.add_parser('caption-zones', help='inspect explicit prepared layers; owner candidates require author acceptance')
+    zones.add_argument('spec')
+    zones.add_argument('--shot', required=True, help='exact unique still-shot name')
+    zones.add_argument('--layers', required=True, help='explicit existing prepared directory; not a verified final-cut selection')
+    zones.add_argument('--regions', help='proposed region JSON; conflicts with inline caption_protection')
+
     sub.add_parser('presets', help='list camera presets')
     a = ap.parse_args(argv)
+
+    if a.cmd == 'talking-sync':
+        from .talking_sync_command import analyze_cut_timing
+        try:
+            report = analyze_cut_timing(a.cut_dir, spec_path=a.spec, vocals_path=a.vocals)
+            payload = json.dumps(report, indent=2, allow_nan=False)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        print(payload)
+        print('advisory: %d talking windows; supplied vocal sample0 assumed film0; '
+              'historical vocal binding and picture scoring unavailable' % len(report.get('shots', [])), file=sys.stderr)
+        return 0
+
+    if a.cmd == 'caption-zones':
+        from .caption_zone_io import analyze_caption_zones
+        try:
+            report = analyze_caption_zones(a.spec, a.shot, layers=a.layers, regions_path=a.regions)
+            payload = json.dumps(report, indent=2, allow_nan=False)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        print(payload)
+        return 0
 
     if a.cmd == 'mouth-patch':
         from .mouth_patch import create_patch

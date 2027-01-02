@@ -5,9 +5,15 @@ from .captions import layout_captions
 from .risk import risk_decision
 
 
-def load_spec(path):
-    with open(path) as f:
+def load_spec(path, *, provenance=None):
+    import io
+    with open(path, 'rb') as f:
+        payload = f.read()
+    # Same text-mode JSON semantics, using a single captured byte sequence.
+    with io.TextIOWrapper(io.BytesIO(payload)) as f:
         spec = json.load(f)
+    if provenance is not None:
+        provenance['spec_bytes'] = payload
     base = os.path.dirname(os.path.abspath(path))
     def fix(p):
         return p if p is None or os.path.isabs(p) else os.path.normpath(os.path.join(base, p))
@@ -33,6 +39,40 @@ def load_spec(path):
     if spec.get('audio'):
         spec['audio'] = fix(spec['audio'])
     return spec
+
+
+def _caption_protection_records(spec, field='caption_protection'):
+    """Pin opted-in still annotations before output; no model or source writes."""
+    import hashlib
+    import io
+    import stat
+    from PIL import Image
+    from .caption_protection import validate as validate_protection
+    records = {}
+    for i, shot in enumerate(spec['shots']):
+        if field not in shot:
+            continue
+        if shot.get('kind', 'still') != 'still':
+            raise ValueError(f'{field} supports still shots only')
+        fd = os.open(shot['src'], os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError('caption protection source must be a regular file')
+            payload = stream.read()
+            after = os.fstat(stream.fileno())
+        current = os.stat(shot['src'])
+        stamp = lambda x: (x.st_dev, x.st_ino, x.st_size, x.st_mtime_ns, x.st_ctime_ns)
+        if stamp(before) != stamp(after) or stamp(after) != stamp(current):
+            raise ValueError('caption protection source changed during validation')
+        with Image.open(io.BytesIO(payload)) as image:
+            size = list(image.size)
+        record = validate_protection(shot[field], size, hashlib.sha256(payload).hexdigest())
+        for region in record['regions']:
+            if region['frames'] != 'all' and region['frames'][1] > shot['frames']:
+                raise ValueError('caption protection window exceeds shot frames')
+        records[i] = record
+    return records
 
 
 def film_starts(spec):
@@ -134,6 +174,31 @@ def cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_p
         progress.done()
 
 
+def _settle(future):
+    """Cancel owned work, or wait until it is done. Its own error is advisory; an interruption while it is
+    still running does not count as finished: keep waiting (the work is bounded) so the caller's primary
+    error propagates only once nothing owned is left running."""
+    if future.cancel():
+        return
+    while True:
+        try:
+            future.result()
+            return
+        except BaseException:   # noqa: BLE001 - never replace the primary error
+            if future.done():
+                return
+
+
+def _review_first(shot_risk):
+    """Shots where motion reveals the most fill: look at these first (ranking only, not a verdict).
+    Damped shots stay listed by their undamped score: damping shrinks a bad fill, it does not repair it."""
+    revealed = [max((r.get('show_through') or {}).get('revealed_pct') or 0.0,
+                    (r.get('show_through') or {}).get('undamped_revealed_pct') or 0.0) for r in shot_risk]
+    return [{'shot': r.get('shot'), 'revealed_pct': v, 'motion_scale': r.get('motion_scale')}
+            for v, r in sorted(zip(revealed, shot_risk), key=lambda t: -t[0])
+            if v > 1.0 and r.get('actual_mode') == 'cutout_motion']
+
+
 def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_path=None, smear=True, renderer=None, changed=False, draft=False,
          storyboard=False, camera_hints=False):
     # None means normal1080/fast2d, or fixed540/fast2d with draft. Explicit conflicts reject.
@@ -158,10 +223,28 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         storyboard_mod.check_output_folder(out)   # a preview never overwrites another mode's final or report
     elif _report_mode(out) == 'storyboard':
         raise ValueError(f'{out} holds a storyboard; choose another folder for a draft or normal cut')
+    parsed_provenance = {}
+    spec = load_spec(spec_path, provenance=parsed_provenance)
+    protection_records = _caption_protection_records(spec)
+    reveal_records = _caption_protection_records(spec, 'reveal_policy')
+    if reveal_records:
+        from .reveal_policy import validate as validate_reveal
+        if storyboard or backend != 'local' or renderer != 'fast2d':
+            raise ValueError('reveal_policy requires the local fast2d backend')
+        for index, record in reveal_records.items():
+            if spec['shots'][index].get('safe', 'auto') is False:
+                raise ValueError('reveal_policy conflicts with safe=False')
+            spec['shots'][index]['reveal_policy'] = validate_reveal(record, record['source_size'], record['source_sha256'])
     parts_dir = os.path.join(out, 'storyboard-clips' if storyboard else 'clips')
     if not storyboard:
-        os.makedirs(parts_dir, exist_ok=True)   # a storyboard makes its folder only after its shots are checked
-    spec = load_spec(spec_path)
+        os.makedirs(parts_dir, exist_ok=True)   # opted-in annotation checks precede output writes
+    report_provenance = None
+    try:
+        from . import provenance as report_provenance
+        provenance_state = report_provenance.begin(parsed_provenance.pop('spec_bytes'), out)
+    except Exception as error:
+        report_provenance = None
+        provenance_state = {'schema': 1, 'status': 'unknown', 'error_type': type(error).__name__}
     fps = spec.get('fps', 24)
     shots = spec['shots'][:limit] if limit else spec['shots']
     spec['shots'] = shots
@@ -284,6 +367,18 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     # Only the local backend is known to leave non-still shots to us; others render them after, as before.
     overlap = type(be) is backends.LocalBackend or getattr(be, 'renderer', None) == 'storyboard'
     others = [(i, s) for i, s in enumerate(shots) if s.get('kind', 'still') != 'still']
+    # The post-render smear scan of each still starts as soon as its clip is rendered (same scan, same rows);
+    # smearscan below reuses those rows for the same clip and scans only the rest.
+    prescans, prescan_pool = {}, (ThreadPoolExecutor(max_workers=2) if smear else None)
+    def prescan(i, clip):
+        try:
+            if clip and shots[i].get('kind', 'still') == 'still':
+                prescans[i] = prescan_pool.submit(qa.smear_row_bound, i, shots[i], clip,
+                                                  os.path.join(out, 'smear-before-safe'))
+        except Exception:   # noqa: BLE001 - optional: the shot is scanned after rendering instead
+            pass
+    if smear:
+        be.rendered_callback = prescan
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = {i: pool.submit(render_other, i, s) for i, s in others} if overlap else {}
         try:
@@ -291,7 +386,12 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         except BaseException:
             for future in pending.values():
                 future.cancel()
+            if prescan_pool is not None:
+                prescan_pool.shutdown(cancel_futures=True)
             raise
+        finally:
+            if smear:
+                del be.rendered_callback
         if not overlap:
             pending = {i: pool.submit(render_other, i, s) for i, s in others if not paths[i]}
         stages['still_backend_wall_s'] = time.perf_counter() - stage_start
@@ -314,7 +414,18 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     stage_start = time.perf_counter()
     initial_scan, final_scan, fallback_attempts = None, None, []
     if smear:
-        initial_scan = qa.smearscan(shots, paths, os.path.join(out, 'smear-before-safe'))
+        prescan_pool.shutdown(wait=True)
+        ready = {}
+        for i, future in prescans.items():
+            try:
+                bound = future.result()
+            except Exception:   # noqa: BLE001 - a failed early scan is simply run again below
+                bound = None
+            if bound is not None:
+                ready[i] = bound
+        import inspect
+        early = {'precomputed': ready} if ready and 'precomputed' in inspect.signature(qa.smearscan).parameters else {}
+        initial_scan = qa.smearscan(shots, paths, os.path.join(out, 'smear-before-safe'), **early)
         flagged = set(initial_scan['flagged'])
         for i, shot in enumerate(shots):
             risk = getattr(be, 'risks', {}).get(i, {})
@@ -339,16 +450,40 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     stages['smear_qa_and_safe_retry_s'] = time.perf_counter() - stage_start
     t_render = time.perf_counter() - t0
     stage_start = time.perf_counter()
+    if protection_records:
+        protection_records = _caption_protection_records(spec)  # reject source drift before placement
+    if reveal_records:
+        _caption_protection_records(spec, 'reveal_policy')  # reject policy-source drift after rendering
     contexts, cursor = [], (spec.get('title') or {}).get('frames', 0)
     for i, shot in enumerate(shots):
         contexts.append({'name': shot['name'], 'out_start': cursor,
                          'out_end': cursor + shot['frames'],
                          'plan': getattr(be, 'contexts', {}).get(i)})
+        if i in protection_records:
+            contexts[-1]['caption_protection'] = protection_records[i]
+            contexts[-1]['transition'] = shot.get('transition')
+            mode = (getattr(be, 'risks', {}).get(i) or {}).get('actual_mode', 'unknown')
+            contexts[-1]['actual_mode'] = mode
+            if isinstance(contexts[-1]['plan'], dict):
+                contexts[-1]['plan'] = dict(contexts[-1]['plan'], _caption_actual_mode=mode)
+            if any(isinstance(r['owner'], dict) for r in protection_records[i]['regions']):
+                from .caption_bindings import prepared_identity
+                plan = contexts[-1]['plan']
+                if isinstance(plan, dict):
+                    contexts[-1]['plan'] = dict(plan, _caption_prepared_identity=prepared_identity(protection_records[i], plan))
+                    contexts[-1]['_caption_bound_prepared'] = True
         cursor += shot['frames']
     visible_caption_indices = [i for i, c in enumerate(spec.get('captions', []))
                                if c['start'] < cursor and c['end'] > c['start']]
     visible_captions = [dict(c, end=min(c['end'], cursor)) for c in spec.get('captions', [])
                         if c['start'] < cursor and c['end'] > c['start']]
+    # Per-cue gutters shrink whole shots. Action geometry for that final viewport
+    # is deliberately unknown rather than qualified against the pre-gutter plan.
+    for ctx in contexts:
+        if ctx.get('caption_protection') is not None and any(
+                c.get('gutter') is True and max(c['start'], ctx['out_start']) < min(c['end'], ctx['out_end'])
+                for c in visible_captions):
+            ctx['viewport'] = 'per_cue_gutter_unverified'
     coverage_started = time.perf_counter()
     try:
         from . import font_report
@@ -367,6 +502,14 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
         caption_report = assemble.gutter_geometry(captions, res, font_path)
     else:
         captions, caption_report = layout_captions(visible_captions, contexts, res, font_path)
+    # Recheck the exact prepared evidence used for placement, without mutating
+    # backend plans or injecting annotation metadata into render cache identities.
+    for ctx in contexts:
+        plan = ctx.get('plan')
+        if ctx.get('_caption_bound_prepared') is True:
+            from .caption_bindings import prepared_identity
+            if prepared_identity(ctx['caption_protection'], plan) != plan['_caption_prepared_identity']:
+                raise RuntimeError('prepared caption inputs changed during layout')
     gutter_windows = []
     if caption_mode == 'overlay':
         for k, c in enumerate(captions):
@@ -393,123 +536,146 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     stages['title_s'] = time.perf_counter() - stage_start
     parts += paths
     total = tf + sum(s['frames'] for s in shots)
-    stage_start = time.perf_counter()
-    transitions = ([None] if tf else []) + [s.get('transition') for s in shots]
-    join_options = {'transitions': transitions} if any(transitions) else {}
-    if light:
-        join_options['encode_preset'] = 'ultrafast'
-    finish_options = dict(({'encode_preset': 'ultrafast', 'crf': assemble.DRAFT_FINISH_CRF} if light else {}),
-                          **({'caption_layout': 'gutter'} if caption_mode == 'gutter' else {}),
-                          **({'gutter_windows': gutter_windows} if gutter_windows else {}))
-    # No intermediate raw.mp4: joined frames go straight into the finishing encoder (one encode).
-    final = os.path.join(out, 'first-cut.mp4')
-    cmd = assemble.finish_command(['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{res * 16 // 9}x{res}',
-                                   '-r', str(fps), '-i', '-'], final, total, captions,
-                                  os.path.join(out, 'captions'), fps, res, spec.get('audio'), font_path,
-                                  **finish_options)
-    # With audio, finish trims to the film length (-t); never write frames past it into the pipe.
-    assemble.join_exact(parts, None, fps, res, encoder_cmd=cmd,
-                        **dict(join_options, **({'max_frames': total} if spec.get('audio') else {})))
-    stages['join_s'] = time.perf_counter() - stage_start
-    stages['finish_s'] = 0.0   # fused into join_s
-    progress.stage('checking')
-    stage_start = time.perf_counter()
-    elapsed = time.perf_counter() - t0
-    expected = spec.get('expected_frames') if (spec.get('expected_frames') and not limit) else total
-    from . import shared_review
-    checked = shared_review.check_final(final, captions, total, expected, res=res)
-    clock_result, edge_result = checked['clock'], checked['edges']
-    final_decode, shared_samples = checked['diagnostics'], checked['samples']
-    if checked['shared_decode_s'] is not None:
-        stages['shared_final_decode_s'] = checked['shared_decode_s']
-    report = {
-        'workers': getattr(be, 'workers', None), 'infer_concurrency': backends.INFER_CONCURRENCY if type(be) is backends.LocalBackend else None,
-        'single_encode': True, 'draft_accel': (os.environ.get('STILLSTAGE_DRAFT_ACCEL', '').strip().lower() or None) if draft else None,
-        'inference_provider_priority': getattr(be, 'inference_provider_priority', None),
-        'inference_spinning': getattr(be, 'inference_spinning', None),
-        'mode': 'storyboard' if storyboard else ('draft' if draft else 'normal'),
-        **({'storyboard': {'models': 'none', 'framing': 'whole source over its own blur', 'captions': 'gutter',
-                           'shows': 'order, timing and captions only', 'release_ready': False}} if storyboard else {}),
-        'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'warp_interpolation': ('linear' if draft else 'cubic') if renderer == 'fast2d' else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
-        'out': final, 'shots': len(shots), 'frames': total, 'film_seconds': round(total / fps, 3),
-        'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),
-        'machine': {'cpus': os.cpu_count(), 'load_avg_1m_start': load_start, 'load_avg_1m_end': _loadavg()},
-        'minutes_per_film_minute': round(elapsed / max(1e-9, total / fps), 2),
-        **clock_result, **edge_result, 'final_decode': final_decode,
-    }
-    stages['final_qa_s'] = time.perf_counter() - stage_start
-    report['stage_timings'] = stages
-    backend_timings = {r['index']: r for r in be.timing_report()} if hasattr(be, 'timing_report') else {}
-    if changed:
-        report['changed'] = {'reused': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') or shot_timings.get(i, {}).get('clip_cache_hit') is True],
-                             'rendered': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') is False or shot_timings.get(i, {}).get('clip_cache_hit') is False]}
-    report['shot_timings'] = [{'index': i, 'shot': shot['name'], **backend_timings.get(i, {}),
-                              **shot_timings.get(i, {})} for i, shot in enumerate(shots)]
-    if smear:
-        for row in report['shot_timings']:
-            row['smear_qa_s'] = sum(r.get('qa_s', 0.0) for r in initial_scan['shots'] if r['shot'] == row['shot'])
-            if row['index'] in fallback_attempts:
-                row['smear_qa_s'] += sum(r.get('qa_s', 0.0) for r in changed_scan['shots'] if r['shot'] == row['shot'])
-    if smear:
-        report['smear_flagged'] = final_scan['flagged']
-        report['smear_before_safe'] = initial_scan
-        report['safe_smear_retries'] = [shots[i]['name'] for i in fallback_attempts]
-    report['caption_layout'] = caption_report
-    report['talking_poses'] = _talking_poses(shots, starts, track_sha)
-    if storyboard:
-        report['camera_hints'] = None if not camera_hints else {
-            'framing_evaluated': False,
-            'shots': [{'shot': x['name'], 'kind': x.get('kind', 'still'), 'label': storyboard_mod.camera_hint(x),
-                       'requested_preset': x.get('preset'), 'source': 'explicit' if x.get('preset') is not None else 'auto'}
-                      for x in shots if storyboard_mod.camera_hint(x)]}
-    if rig_previews:
-        report['storyboard_rigs'] = storyboard_rigs.report(rig_previews, shots)
-    report['shot_risk'] = be.risk_report() if hasattr(be, 'risk_report') else []
-    # Shots where motion reveals the most fill: look at these first (ranking only, not a verdict).
-    # Damped shots stay listed by their undamped score: damping shrinks a bad fill, it does not repair it.
-    revealed = [max((r.get('show_through') or {}).get('revealed_pct') or 0.0,
-                    (r.get('show_through') or {}).get('undamped_revealed_pct') or 0.0) for r in report['shot_risk']]
-    report['review_first'] = [{'shot': r.get('shot'), 'revealed_pct': v, 'motion_scale': r.get('motion_scale')}
-                              for v, r in sorted(zip(revealed, report['shot_risk']), key=lambda t: -t[0])
-                              if v > 1.0 and r.get('actual_mode') == 'cutout_motion']
-    report['safe_backend_supported'] = hasattr(be, 'rerender_safe')
-    stage_start = time.perf_counter()
-    try:
-        if shared_samples is not None:
-            report['caption_sheet'] = shared_review._write_caption_sheet(
-                shared_samples['caption_cues'], shared_samples['caption_mids'],
-                shared_samples['caption_tiles'], os.path.join(out, 'captions.jpg'))
-        else:
-            from .review import caption_sheet
-            report['caption_sheet'] = caption_sheet(final, captions, os.path.join(out, 'captions.jpg'))
-    except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
-        report['caption_sheet'] = None
-        report['caption_sheet_error'] = f'{type(exc).__name__}: {exc}'
-    shared_samples = None  # release small sample tiles after advisory sheet assembly
-    stages['caption_sheet_s'] = time.perf_counter() - stage_start
-    stage_start = time.perf_counter()
-    mattings = set()
-    for d in getattr(be, 'layer_dirs', None) or []:
+    # The review sheet reads only shot risk, the review-first ranking and the smear flags, all final by now:
+    # build it while the join encodes instead of after it.
+    # One risk snapshot serves both the sheet and the report; the sheet thread works on its own copies.
+    import copy
+    risk_snapshot = be.risk_report() if hasattr(be, 'risk_report') else []
+    sheet_inputs = copy.deepcopy({'shot_risk': risk_snapshot, 'review_first': _review_first(risk_snapshot),
+                                  **({'smear_flagged': final_scan['flagged']} if smear else {})})
+    sheet_shots, sheet_paths = copy.deepcopy(shots), list(paths)
+    sheet_contexts = dict(getattr(be, 'contexts', {}) or {})
+    def build_sheet():
+        started = time.perf_counter()
         try:
-            with open(os.path.join(d, 'scene.json')) as f:
-                m = json.load(f).get('matting')
-        except (OSError, TypeError, ValueError):
-            continue
-        if m:
-            mattings.add(json.dumps(m, sort_keys=True))
-    report['matting_cache'] = alpha_cache.summary(os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or os.path.join(out, 'matting'))
-    report['matting'] = [json.loads(m) for m in sorted(mattings)]
-    stages['matting_metadata_s'] = time.perf_counter() - stage_start
+            sheet_path = os.path.join(out, 'review-first.jpg')
+            if changed:
+                from .review_cache import cached_review_sheet
+                return cached_review_sheet(sheet_inputs, sheet_shots, sheet_paths, sheet_contexts, sheet_path)
+            from .review import review_sheet
+            return review_sheet(sheet_inputs, sheet_shots, sheet_paths, sheet_contexts, sheet_path), None
+        finally:
+            stages['review_sheet_build_s'] = time.perf_counter() - started   # its own time, overlapping the join
+    sheet_pool = ThreadPoolExecutor(max_workers=1)
+    sheet_future = sheet_pool.submit(build_sheet)
+    try:
+        sheet_pool.shutdown(wait=False)   # inside the guard: if even this fails, the sheet is settled first
+        stage_start = time.perf_counter()
+        transitions = ([None] if tf else []) + [s.get('transition') for s in shots]
+        join_options = {'transitions': transitions} if any(transitions) else {}
+        if light:
+            join_options['encode_preset'] = 'ultrafast'
+        finish_options = dict(({'encode_preset': 'ultrafast', 'crf': assemble.DRAFT_FINISH_CRF} if light else {}),
+                              **({'caption_layout': 'gutter'} if caption_mode == 'gutter' else {}),
+                              **({'gutter_windows': gutter_windows} if gutter_windows else {}))
+        # No intermediate raw.mp4: joined frames go straight into the finishing encoder (one encode).
+        final = os.path.join(out, 'first-cut.mp4')
+        cmd = assemble.finish_command(['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{res * 16 // 9}x{res}',
+                                       '-r', str(fps), '-i', '-'], final, total, captions,
+                                      os.path.join(out, 'captions'), fps, res, spec.get('audio'), font_path,
+                                      **finish_options)
+        # With audio, finish trims to the film length (-t); never write frames past it into the pipe.
+        assemble.join_exact(parts, None, fps, res, encoder_cmd=cmd,
+                            **dict(join_options, **({'max_frames': total} if spec.get('audio') else {})))
+        stages['join_s'] = time.perf_counter() - stage_start
+        stages['finish_s'] = 0.0   # fused into join_s
+        progress.stage('checking')
+        stage_start = time.perf_counter()
+        elapsed = time.perf_counter() - t0
+        expected = spec.get('expected_frames') if (spec.get('expected_frames') and not limit) else total
+        from . import shared_review
+        checked = shared_review.check_final(final, captions, total, expected, res=res)
+        clock_result, edge_result = checked['clock'], checked['edges']
+        final_decode, shared_samples = checked['diagnostics'], checked['samples']
+        if checked['shared_decode_s'] is not None:
+            stages['shared_final_decode_s'] = checked['shared_decode_s']
+        report = {
+            'workers': getattr(be, 'workers', None), 'infer_concurrency': backends.INFER_CONCURRENCY if type(be) is backends.LocalBackend else None,
+            'single_encode': True, 'draft_accel': (os.environ.get('STILLSTAGE_DRAFT_ACCEL', '').strip().lower() or None) if draft else None,
+            'inference_provider_priority': getattr(be, 'inference_provider_priority', None),
+            'inference_spinning': getattr(be, 'inference_spinning', None),
+            'mode': 'storyboard' if storyboard else ('draft' if draft else 'normal'),
+            **({'storyboard': {'models': 'none', 'framing': 'whole source over its own blur', 'captions': 'gutter',
+                               'shows': 'order, timing and captions only', 'release_ready': False}} if storyboard else {}),
+            'draft_profile': {'enabled': draft, 'resolution': res, 'renderer': renderer, 'encode_preset': 'ultrafast' if draft else None, 'warp_interpolation': ('linear' if draft else 'cubic') if renderer == 'fast2d' else None, 'post_render_smear': 'skipped' if not smear else 'enabled', 'release_ready': False},
+            'out': final, 'shots': len(shots), 'frames': total, 'film_seconds': round(total / fps, 3),
+            'render_s': round(t_render, 1), 'total_s': round(elapsed, 1),
+            'machine': {'cpus': os.cpu_count(), 'load_avg_1m_start': load_start, 'load_avg_1m_end': _loadavg()},
+            'minutes_per_film_minute': round(elapsed / max(1e-9, total / fps), 2),
+            **clock_result, **edge_result, 'final_decode': final_decode,
+        }
+        stages['final_qa_s'] = time.perf_counter() - stage_start
+        report['stage_timings'] = stages
+        backend_timings = {r['index']: r for r in be.timing_report()} if hasattr(be, 'timing_report') else {}
+        if changed:
+            report['changed'] = {'reused': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') or shot_timings.get(i, {}).get('clip_cache_hit') is True],
+                                 'rendered': [i for i in range(len(shots)) if backend_timings.get(i, {}).get('render_cache_hit') is False or shot_timings.get(i, {}).get('clip_cache_hit') is False]}
+        report['shot_timings'] = [{'index': i, 'shot': shot['name'], **backend_timings.get(i, {}),
+                                  **shot_timings.get(i, {})} for i, shot in enumerate(shots)]
+        if smear:
+            for row in report['shot_timings']:
+                row['smear_qa_s'] = sum(r.get('qa_s', 0.0) for r in initial_scan['shots'] if r['shot'] == row['shot'])
+                if row['index'] in fallback_attempts:
+                    row['smear_qa_s'] += sum(r.get('qa_s', 0.0) for r in changed_scan['shots'] if r['shot'] == row['shot'])
+        if smear:
+            report['smear_flagged'] = final_scan['flagged']
+            report['smear_before_safe'] = initial_scan
+            report['safe_smear_retries'] = [shots[i]['name'] for i in fallback_attempts]
+        report['caption_layout'] = caption_report
+        report['talking_poses'] = _talking_poses(shots, starts, track_sha)
+        if storyboard:
+            report['camera_hints'] = None if not camera_hints else {
+                'framing_evaluated': False,
+                'shots': [{'shot': x['name'], 'kind': x.get('kind', 'still'), 'label': storyboard_mod.camera_hint(x),
+                           'requested_preset': x.get('preset'), 'source': 'explicit' if x.get('preset') is not None else 'auto'}
+                          for x in shots if storyboard_mod.camera_hint(x)]}
+        if rig_previews:
+            report['storyboard_rigs'] = storyboard_rigs.report(rig_previews, shots)
+        report['shot_risk'] = risk_snapshot
+        report['review_first'] = _review_first(report['shot_risk'])
+        report['safe_backend_supported'] = hasattr(be, 'rerender_safe')
+        stage_start = time.perf_counter()
+        try:
+            if shared_samples is not None:
+                report['caption_sheet'] = shared_review._write_caption_sheet(
+                    shared_samples['caption_cues'], shared_samples['caption_mids'],
+                    shared_samples['caption_tiles'], os.path.join(out, 'captions.jpg'))
+            else:
+                from .review import caption_sheet
+                report['caption_sheet'] = caption_sheet(final, captions, os.path.join(out, 'captions.jpg'))
+        except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
+            report['caption_sheet'] = None
+            report['caption_sheet_error'] = f'{type(exc).__name__}: {exc}'
+        shared_samples = None  # release small sample tiles after advisory sheet assembly
+        stages['caption_sheet_s'] = time.perf_counter() - stage_start
+        stage_start = time.perf_counter()
+        mattings = set()
+        for d in getattr(be, 'layer_dirs', None) or []:
+            try:
+                with open(os.path.join(d, 'scene.json')) as f:
+                    m = json.load(f).get('matting')
+            except (OSError, TypeError, ValueError):
+                continue
+            if m:
+                mattings.add(json.dumps(m, sort_keys=True))
+        report['matting_cache'] = alpha_cache.summary(os.environ.get('STILLSTAGE_ALPHA_CACHE_DIR') or os.path.join(out, 'matting'))
+        report['matting'] = [json.loads(m) for m in sorted(mattings)]
+        try:
+            report['provenance'] = report_provenance.finish(provenance_state) if report_provenance is not None else provenance_state
+        except Exception as error:
+            report['provenance'] = {'schema': 1, 'status': 'unknown', 'error_type': type(error).__name__}
+        stages['matting_metadata_s'] = time.perf_counter() - stage_start
+    except BaseException:
+        # The cut failed after the sheet started: cancel it, or wait until it has really finished, so
+        # nothing is still writing into the output folder once the primary error propagates.
+        _settle(sheet_future)
+        raise
     stage_start = time.perf_counter()
     try:
+        sheet, sheet_cache = sheet_future.result()
+        report['review_sheet'] = sheet
         if changed:
-            from .review_cache import cached_review_sheet
-            report['review_sheet'], report['review_sheet_cache'] = cached_review_sheet(
-                report, shots, paths, getattr(be, 'contexts', {}) or {}, os.path.join(out, 'review-first.jpg'))
-        else:
-            from .review import review_sheet
-            report['review_sheet'] = review_sheet(report, shots, paths, getattr(be, 'contexts', {}) or {},
-                                                  os.path.join(out, 'review-first.jpg'))
+            report['review_sheet_cache'] = sheet_cache
     except Exception as exc:   # noqa: BLE001 - a missing sheet must never fail a finished cut
         report['review_sheet'] = None
         report['review_sheet_error'] = f'{type(exc).__name__}: {exc}'
@@ -526,7 +692,7 @@ def _cut(spec_path, out, backend='local', workers=None, res=None, limit=0, font_
     report['timing_scope'] = {
         'total_s': 'cut processing through caption/review sheets and matting metadata; excludes final report JSON serialization/write',
         'external': 'CLI/import/setup and interpreter shutdown are outside this timer',
-        'stages': 'shared_final_decode_s is nested within final_qa_s and includes caption sampling or qualified recovery/fresh clock; late caption_sheet_s is JPEG assembly/write only in shared mode',
+        'stages': 'review_sheet_build_s overlaps join_s (the sheet is built while the join encodes); review_sheet_s is only the wait for it after the final checks; shared_final_decode_s is nested within final_qa_s and includes caption sampling or qualified recovery/fresh clock; late caption_sheet_s is JPEG assembly/write only in shared mode',
     }
     with open(os.path.join(out, 'report.json'), 'w') as f:
         json.dump(report, f, indent=1)

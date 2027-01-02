@@ -259,10 +259,12 @@ def wrap(d, text, f, width):
     return '\n'.join(lines)
 
 
-def caption_geometry(text, res=1080, font_path=None, position='top'):
+def caption_geometry(text, res=1080, font_path=None, position='top', side=None):
     """Shared panel geometry for placement checks and drawing (inclusive bounds)."""
     if position not in ('top', 'bottom'):
         raise ValueError("caption position must be top or bottom")
+    if side not in (None, 'left', 'right'):
+        raise ValueError('caption side must be left or right')
     RW, RH = res * 16 // 9, res
     if RH < 64:
         raise ValueError('caption resolution must be at least 64')
@@ -270,21 +272,34 @@ def caption_geometry(text, res=1080, font_path=None, position='top'):
     size = max(1, RH // 15)
     while True:
         f = font(size, font_path, text)
-        body = wrap(d, text, f, RW * 0.84)
+        body = wrap(d, text, f, RW * (0.38 if side else 0.84))
+        if side and '\n' not in text and len(body.splitlines()) == 2:
+            words=text.split(); choices=[]
+            for split in range(1,len(words)):
+                lines=[' '.join(words[:split]),' '.join(words[split:])]
+                widths=[d.textlength(line,font=f) for line in lines]
+                if max(widths)<=RW*.38:
+                    choices.append((abs(widths[0]-widths[1]),split,'\n'.join(lines)))
+            if choices:body=min(choices)[2]
         bb = d.multiline_textbbox((0, 0), body, font=f, spacing=10)
         tw, th = bb[2] - bb[0], bb[3] - bb[1]
-        if tw + 60 < RW and th + 44 < RH - 2 * int(RH * 0.035):
+        available = RW * 0.45 if side else RW
+        if tw + 60 < available and th + 44 < RH - 2 * int(RH * 0.035):
             break
+        if side is not None:
+            raise ValueError('caption inset cannot fit at the minimum readable font')
         if size == 1:
             raise ValueError('caption text cannot fit the frame')
         size -= 1
     x0 = (RW - tw) // 2 - 30
+    if side is not None:
+        x0 = int(RW * 0.035) if side == 'left' else RW - int(RW * 0.035) - (tw + 60)
     y0 = int(RH * 0.035)
     if position == 'bottom':
         y0 = RH - 1 - y0 - (th + 44)
     return {'panel': (x0, y0, x0 + tw + 60, y0 + th + 44),
             'origin': (x0 + 30 - bb[0], y0 + 18 - bb[1]),
-            'body': body, 'font': f}
+            'body': body, 'font': f, 'font_size': size, 'lines': len(body.splitlines())}
 
 
 def gutter_geometry(captions, res=1080, font_path=None):
@@ -319,11 +334,11 @@ def gutter_geometry(captions, res=1080, font_path=None):
             'ink_bounds': ink, 'gap': gap}
 
 
-def caption_png(text, path, res=1080, font_path=None, position='top'):
+def caption_png(text, path, res=1080, font_path=None, position='top', side=None):
     RW, RH = res * 16 // 9, res
     im = Image.new('RGBA', (RW, RH), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    g = caption_geometry(text, res, font_path, position)
+    g = caption_geometry(text, res, font_path, position, **({'side': side} if side is not None else {}))
     d.rounded_rectangle(g['panel'], radius=18, fill=(252, 247, 232, 238), outline=(70, 50, 35, 255), width=3)
     d.multiline_text(g['origin'], g['body'], font=g['font'], fill=(45, 32, 25, 255), spacing=10)
     im.save(path)
@@ -364,7 +379,8 @@ def finish_command(video_input, out, total, captions, workdir, fps=24, res=1080,
         filt.append(f"[full][gut]overlay=0:0:enable='{on}'[mixed]")
         last = 'mixed'
     for k, c in enumerate(caps):
-        p = caption_png(c['text'], os.path.join(workdir, f'cap{k:03d}.png'), res, font_path, position='bottom' if caption_layout == 'gutter' or c.get('gutter') is True else c.get('caption_pos', 'top'))
+        side = c.get('caption_side') if caption_layout != 'gutter' and c.get('gutter') is not True else None
+        p = caption_png(c['text'], os.path.join(workdir, f'cap{k:03d}.png'), res, font_path, position='bottom' if caption_layout == 'gutter' or c.get('gutter') is True else c.get('caption_pos', 'top'), **({'side': side} if side is not None else {}))
         inputs += ['-i', p]
         filt.append(f"[{last}][{k + 1}:v]overlay=0:0:enable='between(n,{c['start']},{min(c['end'], total) - 1})'[v{k}]")
         last = f'v{k}'
